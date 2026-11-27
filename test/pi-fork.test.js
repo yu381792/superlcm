@@ -61,6 +61,10 @@ test('Pi budgets source-verified encrypted reasoning using its original output r
  }
  assert.equal(estimatePiRequest(wire,{history,model:{...model,id:'other'}}),raw,'usage from another model cannot calibrate this request')
  assert.equal(estimatePiRequest(wire,{history:[{...history[0],stopReason:'aborted'}],model}),raw,'aborted output is not a paid completion')
+ const native={...model,provider:'openai-codex',api:'openai-codex-responses'}
+ const nativeHistory=history.map(m=>({...m,provider:native.provider,api:native.api}))
+ assert.equal(estimatePiRequest(wire,{history:nativeHistory,model:native}),budgeted,'native Codex receipts must calibrate unchanged encrypted reasoning')
+ assert.equal(estimatePiRequest(changed,{history:nativeHistory,model:native}),estimatePiRequest(changed,{history,model}),'native Codex still counts changed ciphertext conservatively')
  const sameId={...two,id:one.id},ambiguous=[{...history[0],content:[one,sameId].map(item=>({type:'thinking',thinking:'',thinkingSignature:JSON.stringify(item)}))}]
  const collision={...wire,input:[one,sameId]}
  assert.equal(estimatePiRequest(collision,{history:ambiguous,model}),estimatePiRequest(collision),'ambiguous source identities must not be discounted')

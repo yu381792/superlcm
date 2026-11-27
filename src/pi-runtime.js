@@ -214,7 +214,13 @@ export function registerPiCompaction(pi, options, {
   }
   const staleSnapshot = (ctx, current, snap, summaryTokens = 0, forcePrefix = false) => {
     const u = usage(ctx), p = policy()
-    if (!snap || !Number.isFinite(u.window) || u.window <= 0 || (forcePrefix && snap.leafId === ctx.sessionManager.getLeafId())) return false
+    if (!snap || !Number.isFinite(u.window) || u.window <= 0) return false
+    if (forcePrefix) {
+      if (snap.leafId === ctx.sessionManager.getLeafId()) return false
+      const leaf = current.findIndex(e => e.sourceEntry.id === snap.leafId)
+      if (leaf >= 0 && current.slice(leaf + 1).every(e => e.messages.length === 0 && e.sourceEntry.type === 'custom' &&
+        ['superlcm-summary-resize','superlcm-summary-failure'].includes(e.sourceEntry.customType))) return false
+    }
     const cut = current.findIndex(e => e.sourceEntry.id === snap.firstKeptEntryId)
     if (cut <= 0) return true
     const tail = estimatePiMessages(piDialogueMessages(current.slice(cut)), ctx.model)
@@ -256,8 +262,12 @@ export function registerPiCompaction(pi, options, {
             // the stored prefix and current model/settings must still agree.
             const saved=restored.snapshot
             const aligned=restored.compaction?.firstKeptEntryId===saved.firstKeptEntryId&&snapshotMatches(saved,entries(ctx),signature(ctx))?makeSnapshot(ctx,p,settings(),{keepLimit,firstKeptEntryId:saved.firstKeptEntryId}):null
-            if(aligned?.draftKey===restored.draftKey&&!staleSnapshot(ctx,entries(ctx),aligned,estimateSummaryTokens(restored.compaction?.summary||''),saved.leafId===snapshot.leafId)){snapshot=aligned;current.snapshot=aligned}
-            else restored=null
+            // Keep the actual draft leaf, not today's leaf. The resize note
+            // itself is not new dialogue, but later turns must still be checked.
+            const restoredSnapshot=aligned&&{...aligned,leafId:saved.leafId}
+            if(restoredSnapshot?.draftKey===restored.draftKey&&!staleSnapshot(ctx,entries(ctx),restoredSnapshot,estimateSummaryTokens(restored.compaction?.summary||''),true)){
+              snapshot=restoredSnapshot;current.snapshot=restoredSnapshot;current.forcePrefix=true
+            }else restored=null
           }
         }
         catch(error){if(signal.aborted||!(error instanceof SyntaxError))throw error;current.ignorePrepared=true}

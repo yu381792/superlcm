@@ -13,11 +13,12 @@ export function clonePiPayload(payload) {
 // ordinary prompt text. Use a *matching* earlier response's measured reasoning/output
 // usage as a conservative allowance; never discount unverified or changed ciphertext.
 function reasoningReceipts(history,model) {
-  if(!Array.isArray(history)||!model?.provider||!model?.id||(model.api&&!['openai-responses','openai-completions'].includes(model.api)))return null
+  if(!Array.isArray(history)||!model?.provider||!model?.id||(model.api&&!['openai-responses','openai-completions','openai-codex-responses'].includes(model.api)))return null
+  const expectedApi=model.api==='openai-codex-responses'?model.api:'openai-responses'
   const ids=new Map(),blocks=new WeakMap()
   for(const message of history){
     const u=message?.usage
-    if(message?.role!=='assistant'||message.provider!==model.provider||message.model!==model.id||message.api!=='openai-responses'||
+    if(message?.role!=='assistant'||message.provider!==model.provider||message.model!==model.id||message.api!==expectedApi||
        !['stop','toolUse','length'].includes(message.stopReason)||!Array.isArray(message.content)||
        !Number.isSafeInteger(u?.output)||u.output<=0||!Number.isSafeInteger(u?.reasoning)||u.reasoning<0||u.reasoning>u.output||
        !['input','cacheRead','cacheWrite'].every(k=>Number.isSafeInteger(u?.[k]??0)&&(u?.[k]??0)>=0)||

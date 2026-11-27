@@ -382,15 +382,17 @@ test('Pi cold restart restores a completed resized prefix without another summar
  let saved,forks=0
  const r=runtime({readPolicy:mainForkPolicy,responder:async(opts,input)=>opts.command==='pi-ready'&&input.allowEarlier?saved:opts.command==='pi-ready'?{draftKey:saved.draftKey,compaction:saved.compaction}:null,
   fork:async()=>{forks++;throw Error('must reuse completed prefix')}})
- r.rows.splice(0,r.rows.length,...Array.from({length:14},(_,i)=>({sourceEntry:{id:'restart-'+i,type:'message'},messages:[{role:i%2?'assistant':'user',content:i%2?[{type:'text',text:'Historical result. '.repeat(200)}]:'Keep these constraints. '.repeat(200)}]})))
- const initial=makePiSnapshot(r.ctx,mainForkPolicy(),r.settings)
- const smaller=makePiSnapshot(r.ctx,mainForkPolicy(),r.settings,{sourceLimit:Math.floor(initial.sourceTokens*.8)})
+ r.rows.splice(0,r.rows.length,...Array.from({length:14},(_,i)=>({sourceEntry:{id:'restart-'+i,type:'message'},messages:[{role:i%2?'assistant':'user',content:i%2?[{type:'text',text:'Historical result. '.repeat(1000)}]:'Keep these constraints. '.repeat(1000)}]})))
+ const smaller=makePiSnapshot(r.ctx,mainForkPolicy(),r.settings,{firstKeptEntryId:'restart-6'})
  saved={draftKey:smaller.draftKey,snapshot:smaller,compaction:{summary,firstKeptEntryId:smaller.firstKeptEntryId}}
+ r.rows.push({sourceEntry:{id:'resize-note',type:'custom',customType:'superlcm-summary-resize'},messages:[]})
  try{
-  await turn(r);await until(()=>r.api.getState()?.ready)
+  await turn(r);await until(()=>r.api.getState()?.ready||forks>0)
   assert.equal(forks,0);assert.equal(r.api.getState().snapshot.draftKey,smaller.draftKey)
   assert.deepEqual(r.api.getState().snapshot.sourceEntryIds,smaller.sourceEntryIds)
-  assert.ok((await r.api.ready(r.ctx))?.summary)
+  assert.ok((await r.api.ready(r.ctx))?.summary,'resize metadata alone does not stale a valid draft')
+  r.rows.push({sourceEntry:{id:'new-dialogue',type:'message'},messages:[{role:'user',content:'New work.'}]})
+  assert.equal(await r.api.ready(r.ctx),null,'real dialogue remains subject to the stale-tail heuristic')
  }finally{r.handlers.get('session_shutdown')()}
 })
 
