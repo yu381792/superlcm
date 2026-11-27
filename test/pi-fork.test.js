@@ -181,6 +181,24 @@ test('Pi receipt calibration excludes terminal effort metadata but never skips d
  assert.equal(estimatePiWireWithReceipt(current,{...previous,payload:{input:[user,unknown]}},rows,305000,model),null)
 })
 
+test('Pi preserves the native Codex wire prefix when a system update follows the cut',async()=>{
+ const {prepareResponsesPrompt}=await import(pathToFileURL(join(piRoot,'node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js')))
+ const model={...googleModel,id:'gpt-6.2-sol',provider:'openai-codex',api:'openai-codex-responses',reasoning:true,maxTokens:16000,compat:{supportsMidConvoSystemMessages:true}}
+ const inside={role:'system',content:'Keep this in-prefix update.'},outside={role:'system',content:'Do not move this later update.'}
+ const source=[messages[0],first,inside,second,{...first,timestamp:3,content:'Unsummarized dialogue before the update.'},outside,{...first,timestamp:4,content:'Unsummarized dialogue after the update.'}]
+ const toWire=messages=>({input:prepareResponsesPrompt(model,{messages},new Set(['openai-codex']),{supportsMidConvoSystemMessages:true}).input})
+ const original=toWire(source),prefix=toWire(source.slice(0,4)).input
+ assert.deepEqual(original.input.slice(0,prefix.length),prefix)
+ let sent
+ const ctx={model,modelRegistry:{streamSimple(_model,context,options){return {result:async()=>{
+  sent=await options.onPayload(toWire(context.messages))
+  return {stopReason:'stop',content:[{type:'text',text:JSON.stringify({blocks:[{index:0,summary:'# State\nInspection remains pending.'}]})}]}
+ }}}}}
+ const result=await summarizePiFork(ctx,{...snapshot,sourceMessages:[first,second]}, {payload:original,messages:source,model},{forcePrefix:true,stage:async()=>({checkpoints:[]})})
+ assert.deepEqual(sent.input.slice(0,-1),prefix)
+ assert.equal(result.prefixHash,forkHash(prefix))
+})
+
 test('Pi accepts native effort metadata after the summary instruction',async()=>{
  for(const [sdk,api,id] of [[openaiResponsesSDK,'openai-responses','gpt-5'],[anthropicSDK,'anthropic-messages','claude-opus-4-6']])for(const small of [false,true]){
   const model={...googleModel,id,provider:api==='openai-responses'?'openai':'anthropic',api,reasoning:true,maxTokens:16000,contextWindow:small?16000:1000000,compat:{supportsMidConvoEffort:true,supportsMidConvoSystemMessages:true}}

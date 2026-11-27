@@ -141,7 +141,7 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
   // SDKs that fold system updates into the leading prompt must see the full
   // system state, even when the retained dialogue tail is omitted. Providers
   // with in-place system messages keep their original chronological prefix.
-  const inPlaceSystem=model.api==='pi-messages'||(['openai-completions','openai-responses','anthropic-messages'].includes(model.api)&&model.compat?.supportsMidConvoSystemMessages===true)
+  const inPlaceSystem=model.api==='pi-messages'||(['openai-completions','openai-responses','openai-codex-responses','anthropic-messages'].includes(model.api)&&model.compat?.supportsMidConvoSystemMessages===true)
   const branchMessages=prefixOnly?[...convertedMessages.slice(0,boundary),...(!inPlaceSystem?convertedMessages.slice(boundary).filter(m=>m.role==='system'):[])]:convertedMessages
   const fixed=prefixOnly?Math.max(0,snapshot.tokensBefore-originalEstimate):0
   const requestField=value=>['messages','input','contents'].find(key=>Array.isArray(value?.[key]))||(Array.isArray(value?.context?.messages)?'context.messages':null)
