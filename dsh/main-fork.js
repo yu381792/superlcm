@@ -16,12 +16,13 @@ import { selectionPricing } from './selection-pricing.js'
 import { draftNode, assembleTree } from './draft-tree.js'
 import { forkDirective, forkAnchors, forkHash, parseForkTree } from './fork-summary.js'
 import { estimateSummaryTokens } from '../src/summary-tokens.js'
+import {continuationBudgets,renderArchiveDirectory} from '../src/continuation-summary.js'
 import { reindexSession, nodeLevel } from './core.js'
 import {publishForkArchive,withForkLease,forkArchiveSnapshot} from './archive-fork.js'
 import {assembleRegions} from './assembled-region.js'
 import {markerFromSummary} from './marker.js'
 import { dshSummaryLanguage } from './dsh-summary-language.js'
-import {stripRecallMetadata,contentBlocksToText} from './marker.js'
+import {stripRecallMetadata,contentBlocksToText,summaryWithoutDirectory} from './marker.js'
 import {reusableGranularFrontier,originalNodeSources} from './tree-semantics.js'
 
 export function captureMainRequest(engine, agent, options) {
@@ -55,11 +56,15 @@ async function runMainFork(engine,agent,prepared,signal,capture,policy,retry,pro
   const measurement = engine.ctx.tokenMeter.measure(agent.session)
   const priced = selectionPricing(measurement, agent.session.requestHeader(), agent.session)
   const windowLimit = Math.min(policy.contextWindow, route.contextWindow ?? Infinity)
-  const target = Math.max(256,Math.min(Math.floor(policy.summaryPrefixTargetTokens*.7),Math.floor(requested*.65)))
-  const treeOptions={fanout:policy.condensedMinFanout||4,targetTokens:target,incremental:true}
   const language=dshSummaryLanguage(agent.session)
   const correction=['invalid_json','invalid_summary'].includes(retry.previousFailure)
-    ? '\nThe previous attempt failed output validation. Return only the required JSON object, escape every double quote (\\") and newline (\\n) inside summary strings, separate array elements with commas, include every planned leaf and parent exactly once in index order, start each summary with a heading in the requested language, and respect the single shared output budget. Do not call tools or continue the task.' : ''
+    ? '\nThe previous attempt failed output validation. Return only the required JSON object, escape every double quote (\\") and newline (\\n) inside summary strings, separate array elements with commas, include every planned leaf and parent exactly once in index order, start each summary with a heading in the requested language, and respect the separate continuation and archive budgets. Do not call tools or continue the task.' : ''
+  const makeDirective = (plan, reserve) => {
+    const treeOptions={fanout:policy.condensedMinFanout||4,incremental:true,...continuationBudgets(reserve,prepared.activeTokens,plan.length>1,policy.summaryPrefixTargetTokens)}
+    const directive=forkDirective(plan,treeOptions.targetTokens,language.name,treeOptions)+correction
+    const directiveTokens=engine.ctx.tokenMeter.estimateMessage(createUserMessage({content:[{type:'text',text:directive}]}))
+    return {directive,directiveTokens,treeOptions}
+  }
   const buildPlan = () => {
     const builtParts = []; let from = 0, tokens = 0
     const addPart=(start,end,carried=null,snapshot=false)=>{
@@ -83,9 +88,7 @@ async function runMainFork(engine,agent,prepared,signal,capture,policy,retry,pro
       addPart(from,i);from=i+1;tokens=0
     }
     const builtPlan = builtParts.map(part=>part.range)
-    const builtDirective = forkDirective(builtPlan,target,language.name,treeOptions)+correction
-    const builtDirectiveTokens = engine.ctx.tokenMeter.estimateMessage(createUserMessage({content:[{type:'text',text:builtDirective}]}))
-    return { parts: builtParts, plan: builtPlan, directive: builtDirective, directiveTokens: builtDirectiveTokens }
+    return { parts: builtParts, plan: builtPlan, ...makeDirective(builtPlan,requested) }
   }
   const shrinkPrepared = (ratio = 1, directiveOverhead = 2048) => {
     const surfaceNodes = agent.session.surface.nodes
@@ -119,7 +122,7 @@ async function runMainFork(engine,agent,prepared,signal,capture,policy,retry,pro
     if (!shrinkPrepared(0.8)) throw Object.assign(Error('后台摘要的完整消息组无法继续缩小，原文和当前请求已保留。'), { code: 'SUPERLCM_FORK_CAPACITY' })
     prefixOnly = true
   }
-  let { parts, plan, directive, directiveTokens } = buildPlan()
+  let { parts, plan, directive, directiveTokens, treeOptions } = buildPlan()
   let remaining = windowLimit - prepared.activeTokens - directiveTokens - 1024
   if (remaining < 1024 || prefixOnly) {
     if (engine.rollingConfig.forkModelOverride && (route.contextWindow ?? Infinity) < policy.contextWindow && remaining < 1024) {
@@ -129,7 +132,7 @@ async function runMainFork(engine,agent,prepared,signal,capture,policy,retry,pro
     const currentTailTokens = priced.nodes.slice(prepared.endIdx + 1).reduce((sum, node) => sum + node.tokens, 0)
     remaining = windowLimit - Math.max(0, prepared.activeTokens - currentTailTokens) - directiveTokens - 1024
     if (remaining < 1024 && shrinkPrepared(1, directiveTokens)) {
-      ;({ parts, plan, directive, directiveTokens } = buildPlan())
+      ;({ parts, plan, directive, directiveTokens, treeOptions } = buildPlan())
       const shrunkTailTokens = priced.nodes.slice(prepared.endIdx + 1).reduce((sum, node) => sum + node.tokens, 0)
       remaining = windowLimit - Math.max(0, prepared.activeTokens - shrunkTailTokens) - directiveTokens - 1024
     }
@@ -138,6 +141,11 @@ async function runMainFork(engine,agent,prepared,signal,capture,policy,retry,pro
   // A late start/restart can already be past the normal preparation point.
   // Keep the entire frozen prefix; only limit auxiliary output to make room
   // for the appended directive instead of retrying an impossible reservation.
+  if(remaining<requested){
+    const sized=makeDirective(plan,remaining)
+    remaining+=directiveTokens-sized.directiveTokens
+    ;({directive,treeOptions}=sized)
+  }
   const maxTokens=Math.min(requested,Math.floor(remaining))
   const branchMessages = prefixOnly ? request.messages.slice(0, plan.at(-1).lastMessage + 1) : request.messages
   const options = {...request,maxTokens,messages:[...branchMessages,createUserMessage({content:[{type:'text',text:directive}]})]}
@@ -152,8 +160,8 @@ async function runMainFork(engine,agent,prepared,signal,capture,policy,retry,pro
     }
   }))
   signal?.throwIfAborted()
-  // The whole archival tree uses the branch's output allowance. Only the root
-  // installed in the foreground must fit summaryPrefixTargetTokens below.
+  // The branch output limit covers the complete archival tree. The independent
+  // foreground budget below is for continuation prose only, not navigation.
   const inputUsage = ['inputTokens','cacheReadTokens','cacheWriteTokens'].map(key => usage[key] ?? 0)
   const output = usage.outputTokens
   const reported = Number.isSafeInteger(output) && output > 0
@@ -166,6 +174,7 @@ async function runMainFork(engine,agent,prepared,signal,capture,policy,retry,pro
   let blocks
   try { blocks = parseForkTree(text,plan,language,{...treeOptions,targetTokens:hardTreeBudget}) }
   catch (error) { if (error.message === '后台分支摘要超过总输出预算') error.code = 'SUPERLCM_FORK_SUMMARY_BUDGET'; throw error }
+  if (estimateSummaryTokens(blocks.at(-1).summary)>policy.summaryPrefixTargetTokens) throw Object.assign(Error('DSH 后台分支最终摘要超过预算，原文保留。'), { code:'SUPERLCM_FORK_SUMMARY_BUDGET' })
   const built=[]
   for(const block of blocks){
     const children=block.children.map(i=>built[i])
@@ -190,12 +199,25 @@ async function runMainFork(engine,agent,prepared,signal,capture,policy,retry,pro
       trustedChildNodeIds:childIds,treeKind:snapshot?'snapshot':block.kind,treeSourceSeqs,
       usage:block.index===0?usage:{},depth:snapshot?1:block.level===0?1+Math.max(0,...childIds.map(id=>nodeLevel(engine.superLcmStore,agent.session.id,id))):1+Math.max(...children.map(p=>p.depth)),rawOutput:block.index===0?raw:undefined})
   }
-  built.at(-1).usage=usage;built.at(-1).rawOutput=raw;built.at(-1).summaryTreeFormat='incremental-v1'
-  const allTree=built.map(draftNode),tree=allTree.filter((n,i)=>!built[i].carried),frontier=[built.at(-1)]
-  const summarized=assembleTree(engine,frontier,tree,parts.length)
-  const archiveTree=blocks.map((block,index)=>({id:'native:'+allTree[index].nodeId,nativeId:allTree[index].nodeId,kind:built[index].treeKind,level:built[index].depth-1,summary:stripRecallMetadata(contentBlocksToText(built[index].summary)),modelSummary:block.modelSummary,
+  const root=built.at(-1)
+  root.usage=usage;root.rawOutput=raw;root.summaryTreeFormat='incremental-v1'
+  const allTree=built.map(draftNode),tree=allTree.filter((n,i)=>!built[i].carried),frontier=[root]
+  const archiveTree=blocks.map((block,index)=>({id:'native:'+allTree[index].nodeId,nativeId:allTree[index].nodeId,kind:built[index].treeKind,level:built[index].depth-1,summary:stripRecallMetadata(contentBlocksToText(summaryWithoutDirectory(built[index].summary))),modelSummary:block.modelSummary,
     sources:built[index].treeSourceSeqs??built[index].shadowedSeqs,children:built[index].trustedChildNodeIds.map(id=>'native:'+id)}))
-  if (engine.ctx.tokenMeter.estimateMessage(summarized.checkpointMessage)>policy.summaryPrefixTargetTokens) throw Object.assign(Error('DSH 后台分支最终摘要超过预算，原文保留。'), { code:'SUPERLCM_FORK_SUMMARY_BUDGET' })
+  const byNativeId=new Map(archiveTree.map(node=>[node.nativeId,node])),rootId=allTree.at(-1).nodeId
+  const directoryNodes=(root.trustedChildNodeIds.length?root.trustedChildNodeIds:[rootId]).map(id=>{
+    const node=byNativeId.get(id)
+    if(node)return {id,level:node.level,first:node.sources[0],last:node.sources.at(-1),summary:node.summary}
+    const existing=engine.superLcmStore.getNode(agent.session.id,id)
+    const sources=originalNodeSources(engine.superLcmStore,agent.session.id,id,seq=>agent.session.eventAt(seq))
+    return {id,level:nodeLevel(engine.superLcmStore,agent.session.id,id)-1,first:sources[0],last:sources.at(-1),summary:existing.summaryText}
+  })
+  const directory=renderArchiveDirectory(`用 lcm_describe ${JSON.stringify({node_id:rootId})} 查看目录；把 node_id 换为下列节点 ID 可展开，精确原文用 lcm_expand。`,directoryNodes)
+  const {content}=root.checkpointMessage
+  // Keep the native summary event and its framed checkpoint byte-aligned.
+  root.summary=[...root.summary.slice(0,-1),{type:'text',text:directory},root.summary.at(-1)]
+  root.checkpointMessage={...root.checkpointMessage,content:[content[0],...root.summary,content.at(-1)]}
+  const summarized=assembleTree(engine,frontier,tree,parts.length)
   try{await publishForkArchive(engine.superLcmStore.path,agent.session.id,archiveTree,{provider:request.provider,model:request.model,usage},archiveSnapshot)}catch(error){engine.ctx.logger?.warn?.('后台摘要归档待重试：'+error.message)}
   return {...summarized,summaryTreeFormat:'incremental-v1',forkParts:frontier,forkLeafCount:parts.length,rawOutput:raw,usage,prefixHash:forkHash(request.messages),mainFork:true}
 }

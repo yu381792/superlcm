@@ -1,6 +1,6 @@
-import { markerFromSummary, stripRecallMetadata } from './marker.js'
+import { markerFromSummary, stripRecallMetadata, summaryWithoutDirectory } from './marker.js'
 
-export const plainSummaryBlocks = summary => summary.flatMap(block => {
+export const plainSummaryBlocks = summary => summaryWithoutDirectory(summary).flatMap(block => {
   if (block.type !== 'text') return [block]
   const text=stripRecallMetadata(block.text)
   return text ? [{...block,text}] : []

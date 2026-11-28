@@ -1,4 +1,5 @@
 import {cappedRecentKeep} from './recent-retention.js'
+import {CONTINUATION_TOKENS} from './continuation-summary.js'
 import { createHash } from 'node:crypto'
 import { estimateSummaryTokens } from './summary-tokens.js'
 import { estimatePiRequest, measuredPiContextTokens } from './pi-request.js'
@@ -28,7 +29,9 @@ export const estimatePiMessages=(messages,model)=>Math.max(estimateSummaryTokens
 export const piDialogueMessages=entries=>entries.flatMap(e=>e.messages.filter(dialogueMessage))
 export const snapshotPrefix = (entries, index) => piDigest(view(entries.slice(0, index)))
 export function piSignature(ctx, policy, settings = {}) {
-  return piDigest([policy, ctx.model?.provider, ctx.model?.id, ctx.model?.contextWindow, ctx.model?.maxTokens, ctx.model?.api, ctx.model?.baseUrl, settings.thinkingLevel, settings.compaction, !!settings.images?.blockImages])
+  // Older drafts without the separate budget and visible directory are not reusable by a new runtime.
+  return piDigest([policy, ctx.model?.provider, ctx.model?.id, ctx.model?.contextWindow, ctx.model?.maxTokens, ctx.model?.api, ctx.model?.baseUrl, settings.thinkingLevel, settings.compaction, !!settings.images?.blockImages,
+    ...(policy.summaryMode === 'main-fork' ? [CONTINUATION_TOKENS, 'archive-directory-v1'] : [])])
 }
 export function snapshotMatches(snapshot, entries, signature) {
   const cut = entries.findIndex(e => e.sourceEntry.id === snapshot.firstKeptEntryId)

@@ -78,8 +78,9 @@ export async function lab({capacity=200000,maxTokens=2048,mode='normal',config={
     new SessionStore(ctx);new SessionProjections(ctx);new Llm(ctx)
     ctx.llm.registerAdapter(['lab-primary','lab-backup','lab-main'],new Offline())
     if(persistent){const options={root:join(dir,'sessions'),compression:'none'};if(typeof Persistence.default==='function')new Persistence.default(ctx,options);else await ctx.plugin(Persistence,options).await()}
-    new TokenMeter(ctx);new Agents(ctx)
+    new TokenMeter(ctx);await ctx.plugin(Agents).await()
     new SystemPrompt(ctx,{includeHarnessIdentity:false,includeRuntimeContext:false});new Tools(ctx,{mode:'native'})
+    if(typeof ctx.tools.setExecutor==='function')await ctx.plugin(await import('@deepseek-ai/dsh-tool-executor-native')).await()
     ctx.plugin(AgentLoop,{agents:[],maxParallelToolCalls:10})
     await until(()=>!!ctx.agentLoop)
     if(fixed){h.fixedText='Fixed operating rules. '+'s'.repeat(fixed);ctx.systemPrompt.section({name:'lab-fixed',order:100,text:h.fixedText,interpolate:false})}

@@ -5,6 +5,7 @@ import {parseForkTree} from './fork-summary.js'
 import { createHash } from 'node:crypto'
 import { forkHash } from './fork-summary.js'
 import { readPiPolicy } from './pi-compaction-policy.js'
+import { CONTINUATION_TOKENS } from './continuation-summary.js'
 export { readPiPolicy, savePiPolicy, piPolicyPath } from './pi-compaction-policy.js'
 import { capturePi } from './pi.js'
 import { summarizeWithModel, summarySettingsRevision } from './summarize.js'
@@ -13,7 +14,7 @@ import { detectSummaryLanguage, userTextFromRecord } from './summary-language.js
 import { estimateSummaryTokens, takeTokenPrefix } from './summary-tokens.js'
 import { isReducedSummary } from './summary-fitting.js'
 import {hasUnrepresentedContent} from './source-completeness.js'
-import {piCheckpointBlocks,savePiForkTree} from './pi-summary-tree.js'
+import {piArchiveDirectory,piCheckpointBlocks,savePiForkTree} from './pi-summary-tree.js'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
 export function piSourceChunks(text, budget = 20000) {
@@ -129,7 +130,7 @@ export async function compactPi(store, input, { signal, summarize = summarizeWit
     fork.tree=validated
   }
   if (fork) { summaries.push(...fork.blocks.map(block => `原文消息 ${block.firstMessage}–${block.lastMessage}\n${block.summary}`)); calls = 1 }
-  const target = Math.min(20000, Math.max(2048, input.tokensBefore * 0.2))
+  const target = fork?.treeOptions?.continuationTokens ? CONTINUATION_TOKENS : Math.min(20000, Math.max(2048, input.tokensBefore * 0.2))
   let nodes = fork?.tree?.length?[fork.tree.at(-1).summary]:summaries
   for (let level = 1; estimateSummaryTokens(nodes.join('\n\n')) > target && level <= 8 && !fork; level++) {
     const next = [],firstLevelKey=usedKeys.length
@@ -148,9 +149,10 @@ export async function compactPi(store, input, { signal, summarize = summarizeWit
   }
   // Check the archived bytes again after model work. No uncertain cut point is published.
   activeBranch(store, session, input.leafId, input.firstKeptEntryId)
-  let treeDetails={}
+  let treeDetails={},archiveRoot
   if(fork?.treeOptions?.incremental){
     treeDetails=savePiForkTree(store,session,input,fork,piCheckpointBlocks(store,session,input,branch),()=>{valid();return true})
+    archiveRoot=treeDetails.summaryRootId
   }else if(fork?.tree&&fork.blocks.every(b=>Array.isArray(b.entryIds)&&b.entryIds.length)){
     const byId=new Map(store.eventRows(session).map(row=>[JSON.parse(store.exact(session,row.ordinal)).id,row]))
     const ranges=fork.blocks.map(block=>{
@@ -159,16 +161,17 @@ export async function compactPi(store, input, { signal, summarize = summarizeWit
     })
     const tree=fork.tree.map(n=>({...n,sourceRecords:ranges.filter((r,i)=>fork.blocks[i].firstMessage>=n.firstMessage&&fork.blocks[i].lastMessage<=n.lastMessage).flatMap(r=>r.rows.map(row=>row.ordinal)),firstMessage:n.level===0?ranges[n.index].first:Math.min(...fork.tree.filter(l=>l.level===0&&l.firstMessage>=n.firstMessage&&l.lastMessage<=n.lastMessage).map(l=>ranges[l.index].first)),lastMessage:n.level===0?ranges[n.index].last:Math.max(...fork.tree.filter(l=>l.level===0&&l.firstMessage>=n.firstMessage&&l.lastMessage<=n.lastMessage).map(l=>ranges[l.index].last))}))
     const originals=[...new Map(ranges.flatMap(r=>r.rows).map(r=>[r.ordinal,{ordinal:r.ordinal,digest:r.digest}])).values()]
-    saveForkTree(store,session,{digest:fork.sourceDigest,originals},tree,{model:fork.model,usage:fork.usage,validate:()=>{valid();return true}})
+    archiveRoot=saveForkTree(store,session,{digest:fork.sourceDigest,originals},tree,{model:fork.model,usage:fork.usage,validate:()=>{valid();return true}}).at(-1)
   }
   const code = store.metadata(session).code
-  const summary = `# SuperLcm · Pi\n\n原文已完整保存在 #${code}（当前分支 ${input.leafId}）。用 lcm_outline 定位，再用 lcm_read {"conversation":"#${code}","from":0,"to":${last}} 分页读取原文。\n${RECALL_POLICY}\n\n` + nodes.join('\n\n') + (input.protectedRequest ? '\n\n<current-user-request historical="true">\n' + input.protectedRequest + '\n</current-user-request>' : '')
+  const directory=archiveRoot?piArchiveDirectory(store,session,code,archiveRoot)+'\n\n':''
+  const summary = `# SuperLcm · Pi\n\n原文已完整保存在 #${code}（当前分支 ${input.leafId}）。用 lcm_outline 定位，再用 lcm_read {"conversation":"#${code}","from":0,"to":${last}} 分页读取原文。\n${RECALL_POLICY}\n\n` + directory + nodes.join('\n\n') + (input.protectedRequest ? '\n\n<current-user-request historical="true">\n' + input.protectedRequest + '\n</current-user-request>' : '')
   if(estimateSummaryTokens(summary)>=(input.sourceTokens??estimateSummaryTokens(input.source))){
     for(const key of usedKeys)store.db.prepare('INSERT OR IGNORE INTO pi_rejected_chunks VALUES(?,?)').run(session,key)
     throw Error('Pi 完整替换摘要没有缩短原文，结果未发布')
   }
   return { summary, firstKeptEntryId: input.firstKeptEntryId, tokensBefore: input.tokensBefore,
-    details: { superlcm: true,...treeDetails,summaryDigest:forkHash(summary),model: fork?.model || setting.model, summaryMode: policy.summaryMode || 'api', ...(fork ? {provider:fork.provider, providerUsage:fork.usage, prefixHash:fork.prefixHash, requestSettingsHash:fork.requestSettingsHash, sourceBlocks:fork.blocks,...(fork.tree?{summaryTree:fork.tree}:{})} : {}), ratio: policy.ratio, summaryRevision:revision, session, leafId: input.leafId, chunks: pieces.length, calls, cached,
+    details: { superlcm: true,...treeDetails,...(fork?.treeOptions?.continuationTokens ? {continuationBudgetTokens:fork.treeOptions.continuationTokens} : {}),summaryDigest:forkHash(summary),model: fork?.model || setting.model, summaryMode: policy.summaryMode || 'api', ...(fork ? {provider:fork.provider, providerUsage:fork.usage, prefixHash:fork.prefixHash, requestSettingsHash:fork.requestSettingsHash, sourceBlocks:fork.blocks,...(fork.tree?{summaryTree:fork.tree}:{})} : {}), ratio: policy.ratio, summaryRevision:revision, session, leafId: input.leafId, chunks: pieces.length, calls, cached,
       readFiles: input.readFiles || [], modifiedFiles: input.modifiedFiles || [] } }
 }
 

@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import {ARCHIVE_DIRECTORY_HEADING} from '../src/continuation-summary.js'
 
 export const MARKER_VERSION = 1
 export const MARKER_PREFIX = 'dsh-lcm:v1:'
@@ -121,6 +122,14 @@ export function appendRecallEnvelope(blocks, { id, children = [] }) {
     marker,
   ].join('\n')
   return [...blocks, { type: 'text', text }]
+}
+
+// Locally rendered navigation is its own block immediately before the recall marker.
+export function summaryWithoutDirectory(blocks) {
+  if(!Array.isArray(blocks))return blocks
+  const index=blocks.length-2,text=blocks[index]?.text
+  return index>0 && typeof text==='string' && text.startsWith(ARCHIVE_DIRECTORY_HEADING+'\n\n') && markerFromSummary(blocks.at(-1))
+    ? blocks.filter((_,i)=>i!==index) : blocks
 }
 
 export function markerFromSummary(summary) {

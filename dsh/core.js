@@ -4,7 +4,7 @@ const {isCompactCheckpointSource}=await import('@deepseek-ai/dsh-compaction').ca
   if(error.code!=='ERR_MODULE_NOT_FOUND')throw error
   return import(pathToFileURL(dshHost().require.resolve('@deepseek-ai/dsh-compaction')).href)
 })
-import { contentBlocksToText, extractMarkers, markerFromSummary, stripRecallMetadata } from './marker.js'
+import { contentBlocksToText, extractMarkers, markerFromSummary, stripRecallMetadata, summaryWithoutDirectory } from './marker.js'
 import { preparedTreeNodes } from './prepared-tree.js'
 import { semanticLevel } from './tree-semantics.js'
 import { checkpointMatches, summaryIdentity, legacyIdentities } from './legacy-checkpoints.js'
@@ -192,7 +192,7 @@ export function nodeFromCompactionEvent(session, event, context) {
     summarySeq: event.seq,
     createdAt: Number.isFinite(event.time) ? event.time : Date.now(),
     summary: event.data?.summary ?? [],
-    summaryText: stripRecallMetadata(contentBlocksToText(event.data?.summary ?? [])),
+    summaryText: stripRecallMetadata(contentBlocksToText(summaryWithoutDirectory(event.data?.summary ?? []))),
     childIds: trustedCheckpointNodeIds(sessionId, events, records, sourceSeqs, context?.identities),
     sourceSeqs,
     shadowedTokenCount: Number.isFinite(event.data?.shadowedTokenCount)

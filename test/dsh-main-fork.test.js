@@ -79,9 +79,10 @@ for(const fits of [true,false])test('native summary tree '+(fits?'may exceed its
  }finally{await close(h)}
 })
 
-test('a complete archival tree may exceed the smaller installed root budget',async()=>{
+test('500K DSH installs an independent 20K continuation budget and an expandable directory',async()=>{
  const h=await lab({capacity:500000,maxTokens:128000,config:{summaryMode:'main-fork'}})
  const original=h.ctx.llm.stream.bind(h.ctx.llm);let budget,branches=0
+ const body=('# Continuation\n'+'Verified decision, important numeric result, and pending action. '.repeat(1100)).trimEnd()
  try{
   history(h,.72)
   h.ctx.llm.stream=options=>!forkScope.getStore()?original(options):(async function*(){
@@ -90,7 +91,10 @@ test('a complete archival tree may exceed the smaller installed root budget',asy
    const plan=JSON.parse(prompt.split('\n').find(line=>line.startsWith('[{"index":')))
    assert.ok(plan.length>1)
    const rootLimit=currentPolicy(h.engine,h.agent).summaryPrefixTargetTokens
+   assert.equal(rootLimit,20000)
+   assert.match(prompt,/own budget of up to 20000 tokens; all other newly written nodes share 12000 tokens/)
    const blocks=plan.map(p=>({index:p.index,summary:'# Historical state\nPreserve decisions and pending work.'}))
+   blocks.at(-1).summary=body
    const total=()=>blocks.reduce((sum,b)=>sum+estimateSummaryTokens(b.summary),0)
    blocks[0].summary+=' '+'x'.repeat(Math.max(0,rootLimit+64-total())*4)
    budget={rootLimit,tree:total(),root:estimateSummaryTokens(blocks.at(-1).summary),output:options.maxTokens}
@@ -107,7 +111,10 @@ test('a complete archival tree may exceed the smaller installed root budget',asy
   assert.deepEqual(await send(h,'KEEP CURRENT INPUT '+ 'x'.repeat(180000)),[])
   assert.equal(count(h,'compaction/summary'),1)
   assert.equal(branches,1)
-  assert.ok(h.main.at(-1).content.includes('KEEP CURRENT INPUT'))
+  const foreground=h.main.at(-1).content
+  assert.ok(foreground.includes('KEEP CURRENT INPUT'))
+  assert.ok(foreground.includes(JSON.stringify(body).slice(1,-1)))
+  assert.ok(foreground.includes('## 归档目录（可展开）')&&foreground.includes('lcm_describe')&&foreground.includes('lcm_expand'))
  }finally{await close(h)}
 })
 
@@ -616,7 +623,14 @@ test('24 main-model compression rounds reuse immutable blocks and merge across r
    assert.ok(marker,JSON.stringify({round,warnings:h.warnings,state:h.engine.backgroundFolds.get(h.agent)?.status,usage:h.ctx.tokenMeter.measure(h.agent.session).totalTokens}));depths.push(nodeLevel(h.engine.superLcmStore,h.agent.session.id,marker.id))
    const parent=h.engine.superLcmStore.getNode(h.agent.session.id,marker.id),decision=parent.summaryText.match(/PARENT_ONLY_DECISION_\d+/)?.[0]
    assert.ok(decision,JSON.stringify({round,depths,summary:parent.summaryText,parentVersion}))
-   assert.ok(h.main.at(-1).content.includes(decision),'the actual model-written parent must reach the resumed conversation')
+   const foreground=h.main.at(-1).content
+   assert.ok(foreground.includes(decision),'the actual model-written parent must reach the resumed conversation')
+   assert.equal(foreground.split('## 归档目录（可展开）').length,2,'replace rather than append directories')
+   assert.ok(!parent.summaryText.includes('归档目录（可展开）'),'navigation is not part of archived prose')
+   for(const child of parent.childIds){
+    assert.ok(foreground.includes(`节点 \`${child}\``),'the new directory points to the actual direct child')
+    assert.ok(h.engine.superLcmStore.getNode(h.agent.session.id,child),'the listed ID resolves in the native store')
+   }
    const rows=shared.db.prepare('SELECT id,summary FROM nodes WHERE session=?').all('dsh-'+h.agent.session.id)
    assert.ok(rows.every(n=>!n.id.startsWith('dsh-fork-')),'native and archive use the same identity')
    for(const node of h.engine.superLcmStore.listNodes(h.agent.session.id,{limit:5000})){

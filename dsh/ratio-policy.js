@@ -1,4 +1,5 @@
 import {cappedRecentKeep} from '../src/recent-retention.js'
+import {CONTINUATION_TOKENS} from '../src/continuation-summary.js'
 // Ratios use the full context window. Output headroom is guarded separately.
 export const OUTPUT_SAFETY_TOKENS = 1024
 export function outputBudget(window,switchRatio,requested) {
@@ -36,7 +37,8 @@ export function deriveRatioPolicy(base, {contextWindow,reservedCompletionTokens=
   // Fixed prompts/tools cannot be compressed. Add them to the normal summary
   // and recent-original budgets instead of squeezing the summary into the
   // last 1K of an otherwise impossible 10% post-compaction target.
-  const desiredSummaryTokens = Math.max(256, Math.floor(Math.min(inputBudget * 0.06, softActiveTokens * 0.5)))
+  const desiredSummaryTokens = base.summaryMode === 'main-fork' ? CONTINUATION_TOKENS
+    : Math.max(256, Math.floor(Math.min(inputBudget * 0.06, softActiveTokens * 0.5)))
   const postTargetTokens = Math.min(softActiveTokens - 1, Math.max(Math.floor(Math.min(inputBudget * 0.1,softActiveTokens * 0.5)), fixedTokens + minRetainTokens + desiredSummaryTokens))
   const summaryPrefixTargetTokens = Math.min(desiredSummaryTokens, postTargetTokens - fixedTokens - minRetainTokens)
   const foldBatchTokens = Math.max(256, Math.min(base.foldBatchTokens, Math.floor((softActiveTokens - fixedTokens - minRetainTokens) / 2)))

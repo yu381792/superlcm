@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { markerFromSummary, contentBlocksToText, stripRecallMetadata } from './marker.js'
+import { markerFromSummary, contentBlocksToText, stripRecallMetadata, summaryWithoutDirectory } from './marker.js'
 import { isCompactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { semanticFrontier, reusableGranularFrontier, isTransparentAssembly } from './tree-semantics.js'
 
@@ -40,7 +40,7 @@ export function preparedTreeNodes(session, event, root, store) {
       || !item.sourceSeqs.every(seq => rootSources.has(seq))) throw Error('invalid prepared summary tree')
     nodes.set(item.nodeId, { ...root, ...item, sessionId: root.sessionId, summarySeq: root.summarySeq,
       createdAt: root.createdAt, compactionId: root.compactionId, status: 'ready',
-      summaryText: stripRecallMetadata(contentBlocksToText(item.summary)) })
+      summaryText: stripRecallMetadata(contentBlocksToText(summaryWithoutDirectory(item.summary))) })
   }
   const ordered = [], visited = new Set(), visiting = new Set()
   const visit = id => {
