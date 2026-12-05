@@ -61,8 +61,7 @@ test('real DSH manager lists one bundled plugin after migration and reconnect, t
   const list=async dir=>{
     // Exercise the installed host's actual inventory reader with an empty live
     // loader: listing bundles does not require starting agents or model calls.
-    const manager={profile:{dir,installAnchor:join(dirname(dirname(realpathSync(host.bin))),'package.json')},ctx:{loader:{entries:()=>[]},get:()=>undefined},managementBundles:new Set()}
-    for(const key of ['listBundles','bundleRows','protectsManager','declaredRows'])manager[key]=PluginManager.prototype[key]
+    const manager=Object.assign(Object.create(PluginManager.prototype),{profile:{dir,installAnchor:join(dirname(dirname(realpathSync(host.bin))),'package.json')},ctx:{loader:{entries:()=>[]},get:()=>undefined},managementBundles:new Set()})
     return (await manager.listBundles()).filter(row=>/superlcm/i.test(row.name))
   }
   const beforePaths=[join(env.DSH_HOME,'cordis.patch.yml'),...['web','acp'].flatMap(n=>['package.json','cordis.patch.yml'].map(file=>join(env.DSH_HOME,'profiles',n,file)))]
