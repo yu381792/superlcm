@@ -3,6 +3,7 @@
 import {isDeepStrictEqual} from 'node:util'
 import {forkHash} from './fork-summary.js'
 import {saveForkTree} from './main-fork.js'
+import {renderArchiveDirectory} from './continuation-summary.js'
 
 const hasTable=(db,name)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name)
 const sorted=values=>[...new Set(values)].sort((a,b)=>a-b)
@@ -74,6 +75,14 @@ export function piCheckpointBlocks(store,session,input,branch){
     checkpoints.push({entryId:entry.id,summaryDigest:forkHash(entry.summary),blocks})
   }
   return checkpoints
+}
+
+// List only the next level. Exact archive IDs and ranges come from the saved
+// tree, never from model-generated labels or request-local message indices.
+export function piArchiveDirectory(store,session,code,rootId){
+  const root=store.node(session,rootId)
+  const children=JSON.parse(root.children),ids=children.length?children:[root.id]
+  return renderArchiveDirectory(`用 lcm_outline ${JSON.stringify({conversation:'#'+code,node:rootId})} 查看此处目录；把 node 换为下列节点 ID 可继续展开，叶节点指向原文记录。`, ids.map(id=>store.node(session,id)))
 }
 
 export function savePiForkTree(store,session,input,fork,checkpoints,valid){

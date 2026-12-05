@@ -17,7 +17,7 @@ const mainFork = process.argv.includes('--main-fork')
 const lateRedactor=process.argv.includes('--late-redactor'),privateSentinel='PRIVATE_SUMMARY_SOURCE_ONLY'
 const queuedInput=process.argv.includes('--queued-input'),abortAfterReplacement=process.argv.includes('--abort-after-replacement'),nativeOverflow=process.argv.includes('--native-overflow')
 assert.ok(!(queuedInput||abortAfterReplacement||nativeOverflow)||mainFork,'lifecycle fixtures require --main-fork')
-const overGoal=process.argv.includes('--over-planning-target')
+const overGoal=process.argv.includes('--over-planning-target'),longContinuation=process.argv.includes('--continuation-20k')
 const earlyNative=process.argv.includes('--early-native-compaction')
 const imageHistory=process.argv.includes('--image-history'),blockImages=process.argv.includes('--block-images'),modelInput=imageHistory?['text','image']:['text']
 const imageData='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jN3cAAAAASUVORK5CYII='
@@ -40,6 +40,7 @@ const malformed = process.argv.includes('--malformed-summary'), missing = proces
 const badSummary = malformed || missing || truncated, nativeFault = nativePayload
 assert.ok(!live || !(slow || fail || cold || huge || largeInput || nativeFault || badSummary), 'fault injection uses only the local endpoint')
 assert.ok(!overGoal||!live,'over-goal fixture uses only the local endpoint')
+assert.ok(!longContinuation||mainFork&&fullWindow&&!live&&!overGoal,'20K continuation fixture requires the 500K local native loop')
 assert.ok(!(nativeFault || nativeOutput || badSummary) || mainFork, 'native fork faults require --main-fork')
 assert.ok(!passive || mainFork && !live && !slow && !fail && !nativeFault && !badSummary, 'passive fixture uses the local native branch')
 const agentDir = join(dir, 'agent'), cwd = join(dir, 'work'), sessions = join(agentDir, 'sessions')
@@ -89,6 +90,10 @@ try {
       const plan=JSON.parse(directive.split('\n').find(line=>line.startsWith('[{"index":')))
       if(missing)plan.pop()
       const blocks=plan.map(part=>({index:part.index,summary:'# 当前状态\n检查尚未结束。部署必须另行获得用户明确授权。原始路径和证据请回查。'}))
+      if(longContinuation){
+        assert.match(directive,/own budget of up to 20000 tokens/)
+        blocks.at(-1).summary+='证'.repeat(12000)
+      }
       if(overGoal){
         const goal=Number(directive.match(/together must fit (\d+) tokens/)[1])
         const total=()=>estimateSummaryTokens(blocks.map(b=>b.summary).join('\n'))
@@ -302,6 +307,21 @@ try {
       assert.ok(branchSummaryBudget.total>branchSummaryBudget.goal)
       assert.equal(estimateSummaryTokens(swapEntry.details.summaryTree.map(n=>n.summary).join('\n')),branchSummaryBudget.total,'save the full tree without trimming')
     }
+    if(longContinuation){
+      assert.equal(swapEntry.details.continuationBudgetTokens,20000)
+      const root=swapEntry.details.summaryTree.at(-1).summary
+      const tokens=estimateSummaryTokens(root)
+      assert.ok(tokens>=18000&&tokens<=20000)
+      assert.ok(swapEntry.summary.includes(root),'the whole continuation is installed, not merely archived')
+      const next=mainPayloads.at(-1),nextMessages=JSON.stringify(next.messages)
+      assert.ok(nextMessages.includes(JSON.stringify(root).slice(1,-1)), 'the whole continuation reaches the next foreground request')
+      const archived=archive.outline(key,swapEntry.details.summaryRootId)
+      assert.ok(nextMessages.includes('## 归档目录（可展开）')&&nextMessages.includes(archived.node.id))
+      for(const node of archived.nodes||[])assert.ok(nextMessages.includes(node.id),'the directory exposes expandable archive node IDs')
+      assert.deepEqual(next.tools,main.tools,'compaction preserves the active provider tool declarations')
+      assert.ok(next.tools.some(tool=>tool.function?.name==='lcm_outline'),'the directory tool is callable after replacement')
+      branchSummaryBudget={continuation:swapEntry.details.continuationBudgetTokens,installed:tokens,archiveDirectory:true,toolDeclarationsPreserved:true}
+    }
     if(fullWindow){assert.equal(piOutputReserve(main),ratio50&&!nativeOutput?128000:90000);assert.equal(session.model.maxTokens,128000)}
     if(nativeOutput&&!fullWindow)assert.equal(piOutputReserve(main),18000)
   }
@@ -313,7 +333,7 @@ try {
   assert.ok(archive.eventRows(key).map(row => archive.exact(key, row.ordinal)).join('').startsWith(original))
   const receipt = { ok: true, directory: dir, installedPi: JSON.parse(readFileSync(join(packageRoot, 'package.json'))).version, backgroundAt: ratio50?'40%':'70%', replacedAt: ratio50?'50%':'80%', mainContinuedDuringPreparation: true,
     mode: mainFork?'native-main-fork':slow ? 'slow-summary-capacity-wait' : 'normal',contextWindow:window,configuredMaxTokens:maxTokens,effectiveMaxTokens:mainFork?piOutputReserve(mainPayloads[0]):undefined, uninterruptedMainTurns: mainCalls, summaryModel: mainFork?(otherModel?'scripted-summary':'scripted-main'):model.model, summaryModelCalls:apiCalls,expandedRecovery:mainFork&&branchPayloads.length>1, replacementSummaryHttpRequests: live || slow ? 'lookup-only path' : swapApiCalls - readyApiCalls,
-    nativeBoundaryCommit: true, appendedUserAndToolResultsPreserved: true, fullOriginalPreserved: true,...(queuedInput?{queuedInputDelivered:true}:{}),...(overGoal?{branchSummaryBudget}:{}),...(earlyNative?{earlyNativeCompactionRespected:true}:{}) }
+    nativeBoundaryCommit: true, appendedUserAndToolResultsPreserved: true, fullOriginalPreserved: true,...(queuedInput?{queuedInputDelivered:true}:{}),...(overGoal||longContinuation?{branchSummaryBudget}:{}),...(earlyNative?{earlyNativeCompactionRespected:true}:{}) }
   writeFileSync(join(dir, 'receipt.json'), JSON.stringify(receipt, null, 2) + '\n'); console.log(JSON.stringify(receipt))
   }
   if(lateRedactor){assert.ok(original.includes(privateSentinel));assert.ok(readFileSync(manager.getSessionFile(),'utf8').startsWith(original));assert.ok(apiCalls>0);console.log(JSON.stringify({lateRedactor:true,foregroundRequests:mainCalls,summaryRequests:apiCalls,secretReachedProvider:false,originalsUnchanged:true}))}

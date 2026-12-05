@@ -674,6 +674,30 @@ test('Pi empty deltas do not delay the idle timeout',async t=>{
  }finally{release?.();t.mock.timers.reset()}
 })
 
+test('Pi gives the continuation its own 20K while preserving the 12K archive allocation',async()=>{
+ const model={...capture.model,contextWindow:500000,maxTokens:128000}
+ const captured={...capture,model,payload:{...payload,max_tokens:128000}}
+ const root=('# Continuation checkpoint\n'+'Important decision, numeric result, and reason. '.repeat(1500)).trimEnd()
+ const rootTokens=estimateSummaryTokens(root)
+ assert.ok(rootTokens>12000&&rootTokens<20000)
+ let calls=0
+ const ctx={model,modelRegistry:{streamSimple(_m,{messages},options){
+  calls++
+  const prompt=messages.at(-1).content
+  assert.match(prompt,/together must fit 32000 tokens/)
+  assert.match(prompt,/final node \(index 2\).*own budget of up to 20000 tokens; all other newly written nodes share 12000 tokens/)
+  assert.doesNotMatch(prompt,/Each parent must be shorter/)
+  const wire=options.onPayload({...captured.payload,messages:[...payload.messages,{role:'user',content:prompt}]})
+  assert.ok(piOutputReserve(wire,model)>32000)
+  const blocks=[{index:0,summary:'# Source A\nKeep the original request.'},{index:1,summary:'# Source B\nInspection is unfinished.'},{index:2,summary:root}]
+  return {result:async()=>({stopReason:'stop',content:[{type:'text',text:JSON.stringify({blocks})}],usage:{input:350000,output:rootTokens+256}})}
+ }}}
+ const result=await summarizePiFork(ctx,{...snapshot,tokensBefore:350000,summaryTuning:{targetTokens:1,fanout:4}},captured,{stage:async()=>{}})
+ assert.equal(calls,1)
+ assert.equal(result.treeOptions.continuationTokens,20000)
+ assert.equal(forkHash(result.tree.at(-1).summary),forkHash(root))
+})
+
 for(const excess of [.01,.07])test('Pi accepts a complete tree '+Math.round(excess*100)+'% above its planning goal within the sent output limit',async()=>{
  let goal,actual,output
  const ctx={model:capture.model,modelRegistry:{streamSimple(_m,_c,options){

@@ -65,6 +65,12 @@ test('Pi reuses immutable blocks and merges across 24 native compactions without
   }
   if(priorOverview)assert.ok(f.store.find(priorOverview,{session:c.details.session}).summaries.length,'old overview remains searchable')
   if(c.details.summaryRootKind==='overview')priorOverview='OVERVIEW_ONLY_'+(round+1)
+  const {session,summaryRootId}=c.details,outline=f.store.outline(session,summaryRootId)
+  assert.ok(c.summary.includes('## 归档目录（可展开）'))
+  for(const node of outline.nodes||[outline.node]){
+   assert.ok(c.summary.includes(`L${node.level} · 原文 #${node.first}–#${node.last} · 节点 \`${node.id}\``))
+   assert.ok(f.store.outline(session,node.id).node)
+  }
   const tail=f.manager.buildSessionProjection().entries.filter(e=>e.sourceEntry.id===c.firstKeptEntryId).flatMap(e=>e.messages)
   f.manager.appendCompaction(c.summary,c.firstKeptEntryId,c.tokensBefore,c.details,true)
   assert.ok(readFileSync(f.manager.getSessionFile()).subarray(0,before.length).equals(before))

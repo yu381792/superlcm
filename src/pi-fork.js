@@ -6,6 +6,7 @@ import { findCli } from './runtime.js'
 import { forkHash, forkAnchors, forkDirective, parseForkTree } from './fork-summary.js'
 import {summaryToolPairing} from './summary-source.js'
 import { estimateSummaryTokens } from './summary-tokens.js'
+import { continuationBudgets } from './continuation-summary.js'
 import { dialogueMessage, serializePiMessages } from './pi-snapshot.js'
 import { summaryAttempt } from './summary-attempt.js'
 import { piAuxiliaryRequest } from './pi-provider-boundary.js'
@@ -124,16 +125,20 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
   const blockImages=!!capture.blockImages,convertedMessages=await convert(capture.messages,{blockImages})
   const plan = await piForkPlanConverted(snapshot, convertedMessages,{...staged,blockImages}).catch(error=>{error.code='SUPERLCM_PI_CAPTURE_INVALID';throw error})
   signal?.throwIfAborted()
-  const target = Math.min(20000, Math.max(2048, snapshot.tokensBefore * .15))
   const nativeReserve=Math.min(piOutputReserve(null,model),override?piOutputReserve(null,model):piOutputReserve(capture.payload,model))
-  const planningOptions={fanout:snapshot.summaryTuning?.fanout||4,incremental:true,targetTokens:Math.max(256,Math.min(target,12000,Math.floor(nativeReserve*.65)))}
   const correction=['invalid_json','invalid_summary'].includes(previousFailure)
-    ?'\nThe previous attempt failed output validation. Return only the required JSON object, escape every double quote (\\") and newline (\\n) inside summary strings, separate array elements with commas, include every planned leaf and parent exactly once in index order, start each summary with a heading in the requested language, and respect the single shared output budget. Do not call tools or continue the task.':''
-  const directive = forkDirective(plan, planningOptions.targetTokens,undefined,planningOptions)+correction
-  const limit = model.contextWindow - 1024 - Math.max(1024,model.contextWindow*.02)
+    ?'\nThe previous attempt failed output validation. Return only the required JSON object, escape every double quote (\\") and newline (\\n) inside summary strings, separate array elements with commas, include every planned leaf and parent exactly once in index order, start each summary with a heading in the requested language, and respect the separate continuation and archive budgets. Do not call tools or continue the task.':''
+  const makeDirective=reserve=>{
+    const options={fanout:snapshot.summaryTuning?.fanout||4,incremental:true,...continuationBudgets(reserve,snapshot.tokensBefore,plan.length>1)}
+    return {options,text:forkDirective(plan,options.targetTokens,undefined,options)+correction}
+  }
+  let {options:planningOptions,text:directive}=makeDirective(nativeReserve)
+  const safety=Math.max(1024,model.contextWindow*.02)
+  const limit = model.contextWindow - safety - 1024
   const originalEstimate=estimatePiRequest(capture.payload,{history:convertedMessages,model:capture.model})
   const projectedEstimate=estimatePiRequest(convertedMessages,{history:convertedMessages,model})
-  const prefixOnly=forcePrefix||Number.isFinite(limit)&&Math.max(snapshot.tokensBefore,originalEstimate,projectedEstimate)+estimateSummaryTokens(directive)>=limit
+  const fullInput=Math.max(snapshot.tokensBefore,originalEstimate,projectedEstimate)
+  const prefixOnly=forcePrefix||Number.isFinite(limit)&&fullInput+estimateSummaryTokens(directive)>=limit
   // A resumed near-full session may not fit the retained tail plus a directive.
   // Branch at the already selected history boundary instead. Every summarized
   // message stays intact; the unsummarized tail remains in the foreground.
@@ -144,6 +149,9 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
   const inPlaceSystem=model.api==='pi-messages'||(['openai-completions','openai-responses','openai-codex-responses','anthropic-messages'].includes(model.api)&&model.compat?.supportsMidConvoSystemMessages===true)
   const branchMessages=prefixOnly?[...convertedMessages.slice(0,boundary),...(!inPlaceSystem?convertedMessages.slice(boundary).filter(m=>m.role==='system'):[])]:convertedMessages
   const fixed=prefixOnly?Math.max(0,snapshot.tokensBefore-originalEstimate):0
+  const inputEstimate=prefixOnly?estimatePiRequest(branchMessages,{history:convertedMessages,model})+fixed:fullInput
+  const outputEstimate=model.contextWindow-safety-inputEstimate-estimateSummaryTokens(directive)-1
+  if(outputEstimate<nativeReserve)({options:planningOptions,text:directive}=makeDirective(outputEstimate))
   const requestField=value=>['messages','input','contents'].find(key=>Array.isArray(value?.[key]))||(Array.isArray(value?.context?.messages)?'context.messages':null)
   const requestMessages=(value,field)=>field==='context.messages'?value?.context?.messages:value?.[field]
   const withMessages=(value,field,messages)=>field==='context.messages'?{...value,context:{...value.context,messages}}:{...value,[field]:messages}
@@ -201,14 +209,14 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
       if(transformedField!==targetField){unsupported=Object.assign(Error('Pi 请求处理链改变了摘要请求结构，原文保留'),{code:'SUPERLCM_PI_UNSUPPORTED_REQUEST'});throw unsupported}
       const estimated=estimatePiRequest(replay,{history:convertedMessages,model})
       const input=prefixOnly?estimated+fixed:Math.max(snapshot.tokensBefore,estimated)
-      const available=model.contextWindow-input-Math.max(1024,model.contextWindow*.02)-1
+      const available=model.contextWindow-input-safety-1
       if(available<1){capacityError=Object.assign(Error('Pi 后台分支最终请求没有足够输入空间，原文保留'),{code:'SUPERLCM_PI_PREFIX_CAPACITY'});throw capacityError}
       try{replay=limitPiOutput(replay,model,Math.min(available,nativeReserve))}catch(error){
         if(error.code==='SUPERLCM_PI_OUTPUT_CAPACITY')capacityError=Object.assign(error,{code:'SUPERLCM_PI_PREFIX_CAPACITY'})
         else if(['SUPERLCM_PI_UNSUPPORTED_REQUEST','SUPERLCM_PI_INVALID_BUDGET'].includes(error.code))unsupported=error
         throw error
       }
-      const finalLimit=model.contextWindow-piOutputReserve(replay,model)-Math.max(1024,model.contextWindow*.02)
+      const finalLimit=model.contextWindow-piOutputReserve(replay,model)-safety
       if(!Number.isFinite(finalLimit)||finalLimit<=0)throw Error('Pi 摘要模型缺少有效输入容量，原文保留')
       wirePrefix=requestMessages(replay,targetField).slice(0,override?generatedPrefix.length:nativePrefix.length)
       wireSettings=targetField==='context.messages'?withMessages(replay,targetField,undefined):Object.fromEntries(Object.entries(replay).filter(([key])=>key!==targetField))
@@ -246,7 +254,7 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
   // Subscription gateways may remove an unsupported output cap. A complete
   // reply is still usable when its full receipt (including cached input and
   // reasoning output) fits both the original output allowance and the window.
-  const receiptFits=Number.isSafeInteger(actual)&&actual>0&&actual<=nativeReserve&&countedInput.every(n=>Number.isSafeInteger(n)&&n>=0)&&countedInput.some(n=>n>0)&&countedInput.reduce((a,b)=>a+b,0)+actual+Math.max(1024,model.contextWindow*.02)<model.contextWindow
+  const receiptFits=Number.isSafeInteger(actual)&&actual>0&&actual<=nativeReserve&&countedInput.every(n=>Number.isSafeInteger(n)&&n>=0)&&countedInput.some(n=>n>0)&&countedInput.reduce((a,b)=>a+b,0)+actual+safety<model.contextWindow
   if(Number.isFinite(actual)&&actual>sentLimit){
     if(actual>nativeReserve)throw Object.assign(Error('Pi 供应商返回的输出用量超过原始额度，原文保留'),{code:'SUPERLCM_PI_UNSUPPORTED_REQUEST'})
     if(!receiptFits)throw Object.assign(Error('Pi 后台分支输出回执无法确认窗口安全，需缩小完整前缀。原文保留'),{code:'SUPERLCM_PI_PREFIX_CAPACITY'})
@@ -254,7 +262,7 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
   // The continuation root is checked independently before installation. Never
   // discard a usable, completed reply just because a gateway ignored our cap.
   const verified=Number.isSafeInteger(actual)&&actual>0&&(actual<=sentLimit||receiptFits)
-  const treeOptions={fanout:planningOptions.fanout,incremental:true,targetTokens:verified?Math.max(sentLimit,estimateSummaryTokens(text)):sentLimit}
+  const treeOptions={...planningOptions,targetTokens:verified?Math.max(sentLimit,estimateSummaryTokens(text)):sentLimit}
   let tree
   try{tree=parseForkTree(text,plan,undefined,treeOptions)}
   catch(error){
