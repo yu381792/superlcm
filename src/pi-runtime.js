@@ -12,6 +12,7 @@ export { serializePiMessages } from './pi-snapshot.js'
 export { estimatePiRequest } from './pi-request.js'
 
 const terminalFailure = error => !(error instanceof SyntaxError) && ['SUPERLCM_PI_UNSUPPORTED_REQUEST','SUPERLCM_PI_UNSHRINKABLE_PREFIX','SUPERLCM_PI_INVALID_BUDGET','SUPERLCM_PI_REPLAY_REFUSED','SUPERLCM_PI_INVALID_SUMMARY'].includes(error.code)
+const draftSuperseded='SUPERLCM_PI_DRAFT_SUPERSEDED', waitExpired='SUPERLCM_PI_FOREGROUND_WAIT_EXPIRED'
 
 export function piCompactRequest({ node, script, home, command = 'pi-prepare' }, input, signal) {
   return new Promise((resolve, reject) => {
@@ -38,7 +39,7 @@ export function piCompactRequest({ node, script, home, command = 'pi-prepare' },
     child.stdin.on('error', error => finish(error))
     child.stdout.on('data', data => { if(settled)return;bytes+=Buffer.byteLength(data);if(bytes>2*1024*1024){finish(new Error('Pi 摘要结果过大'));return};output+=data })
     child.on('close', code => {
-      try { const value = JSON.parse(output); if (code !== 0 || value.error) throw Error(value.error || 'Pi 后台摘要服务失败'); finish(null, value.prepared || null) }
+      try { const value = JSON.parse(output); if (code !== 0 || value.error) throw Object.assign(Error(value.error || 'Pi 后台摘要服务失败'),{code:value.code}); finish(null, value.prepared || null) }
       catch (error) { finish(error) }
     })
     try { child.stdin.end(JSON.stringify(input)) } catch (error) { finish(error) }
@@ -46,7 +47,7 @@ export function piCompactRequest({ node, script, home, command = 'pi-prepare' },
 }
 
 export function registerPiCompaction(pi, options, {
-  request = piCompactRequest, policy = () => readPiPolicy(options.home), makeSnapshot = makePiSnapshot, guardTimeoutMs = 180000,attemptTimeoutMs=600000,fork=summarizePiFork, createBoundary=piProviderBoundary,
+  request = piCompactRequest, policy = () => readPiPolicy(options.home), makeSnapshot = makePiSnapshot, guardTimeoutMs = 180000, foregroundWaitMs = 25000,attemptTimeoutMs=600000,fork=summarizePiFork, createBoundary=piProviderBoundary,
 } = {}) {
   let state = null, swapping = null, retryAfter = 0, failures = 0, retrySignature = null, capture = null, foregroundCapture = null, epoch = 0, sessionController = new AbortController()
   let activitySignal,activityCleanup,protectionAbort=false,activeModel=null
@@ -218,7 +219,7 @@ export function registerPiCompaction(pi, options, {
       if (snap.leafId === ctx.sessionManager.getLeafId()) return false
       const leaf = current.findIndex(e => e.sourceEntry.id === snap.leafId)
       if (leaf >= 0 && current.slice(leaf + 1).every(e => e.messages.length === 0 && e.sourceEntry.type === 'custom' &&
-        ['superlcm-summary-resize','superlcm-summary-failure'].includes(e.sourceEntry.customType))) return false
+        ['superlcm-summary-resize','superlcm-summary-failure','superlcm-summary-prepared','superlcm-summary-foreground-timeout'].includes(e.sourceEntry.customType))) return false
     }
     const cut = current.findIndex(e => e.sourceEntry.id === snap.firstKeptEntryId)
     if (cut <= 0) return true
@@ -258,7 +259,7 @@ export function registerPiCompaction(pi, options, {
       let snapshot = makeSnapshot(ctx, p, settings(),{keepLimit})
       if (!snapshot) return
       let selectedCapture=capture
-      const current = { snapshot, controller: new AbortController(), ready: null, promise: null,attempt:0 }
+      const current = { snapshot, controller: new AbortController(), ready: null, promise: null,attempt:0,started:performance.now(),observedAtStart:budget?.observed??null }
       state = current; status(ctx, undefined)
       const work = async (signal,progress) => {
         if (p.summaryMode !== 'main-fork') return request({ ...options, command: 'pi-prepare' }, snapshot, signal)
@@ -281,7 +282,7 @@ export function registerPiCompaction(pi, options, {
           }
         }
         catch(error){if(signal.aborted||!(error instanceof SyntaxError))throw error;current.ignorePrepared=true}
-        if (restored?.compaction) return restored
+        if (restored?.compaction){current.restored=true;return restored}
         if(!selectedCapture)selectedCapture=capture
         if(!selectedCapture||['id','provider','contextWindow','maxTokens','api','baseUrl'].some(key=>selectedCapture.model?.[key]!==ctx.model?.[key])||normalizePiReasoning(selectedCapture.reasoning)!==normalizePiReasoning(settings().thinkingLevel)||!!selectedCapture.blockImages!==!!settings().images?.blockImages)throw Object.assign(Error('Pi 等待捕获当前模型请求后恢复后台摘要'),{code:'SUPERLCM_PI_CAPTURE_INVALID'})
         // Generation and archive submission are separate phases. A transient
@@ -296,14 +297,14 @@ export function registerPiCompaction(pi, options, {
             }})
           signal.throwIfAborted()
           if(state!==current||!valid(ctx))throw Object.assign(Error('Pi 后台分支已过期'),{code:'SUPERLCM_PI_CAPTURE_INVALID'})
-          current.generated={forkSummary,forkRevision:staged.revision}
+          current.generated={forkSummary,forkRevision:staged.revision,draftPublication:staged.draftPublication}
         }
         let prepared
         try{prepared=await request({ ...options, command: 'pi-prepare' }, { ...snapshot, sourceMessages: undefined, ...current.generated }, signal)}
         catch(error){
           // A root summary that exceeded the foreground budget shrinks the prefix;
           // a rejected tree/source will not become valid by resubmitting it.
-          if(!signal.aborted){
+          if(!signal.aborted&&error.code!==draftSuperseded){
             const msg=String(error.message||error)
             if(/摘要仍超出预算|没有缩短原文|未能缩短/.test(msg))error.code='SUPERLCM_PI_PREFIX_CAPACITY'
             else if(!/database is locked|SQLITE_BUSY|SQLITE_LOCKED|EAGAIN|EBUSY|超时|timed? ?out/i.test(msg))error.code='SUPERLCM_PI_INVALID_SUMMARY'
@@ -329,6 +330,7 @@ export function registerPiCompaction(pi, options, {
             }
             return result
           }catch(error){
+            if(error.code===draftSuperseded)throw error
             if(error.code==='SUPERLCM_PI_PREFIX_CAPACITY'&&p.summaryMode==='main-fork'&&!current.controller.signal.aborted&&state===current&&valid(ctx)){
               const sourceLimit=Math.floor(snapshot.sourceTokens*.8)
               let next=makeSnapshot(ctx,p,settings(),{keepLimit,sourceLimit})
@@ -365,10 +367,15 @@ export function registerPiCompaction(pi, options, {
         if (!valid(ctx)) { stop(); return }
         if (!result?.compaction) throw Error('Pi 后台摘要未返回完整结果，原文保留')
         current.ready = result; clearRetries(); status(ctx, undefined)
+        if(!current.restored)try{pi.appendEntry?.('superlcm-summary-prepared',{
+          elapsedMs:Math.round(performance.now()-current.started),attempts:current.attempt,sourceLeaf:snapshot.leafId,
+          observedAtStart:current.observedAtStart,observedAtReady:capacity(ctx)?.observed??null,
+        })}catch{}
         if (!capacityWaiters.size&&takeoverEnabled(ctx)&&ctx.isIdle() && (reached(ctx, policy().ratio) || danger(ctx))) void swapIdle(ctx)
       }).catch(error => {
         if (state !== current) return
         state = null
+        if(error.code===draftSuperseded){clearRetries();status(ctx,undefined);return}
         if(error.code==='SUPERLCM_PI_CAPTURE_INVALID'){
           clearRetries();status(ctx,undefined)
           if(capture&&capture!==selectedCapture)prepare(ctx)
@@ -392,6 +399,7 @@ export function registerPiCompaction(pi, options, {
     const result = await request({ ...options, command: 'pi-ready' }, {
       session_id: ctx.sessionManager.getSessionId(), draftKey: selected.snapshot.draftKey,
     }, signal)
+    signal?.throwIfAborted()
     if (state !== selected) return null
     if (!valid(ctx, current) || !result?.compaction) { stop(); return null }
     const compaction = result.compaction
@@ -409,7 +417,8 @@ export function registerPiCompaction(pi, options, {
     return { ...compaction, tokensBefore: measuredBefore || ctx.getContextUsage()?.tokens || compaction.tokensBefore,
       details: { ...compaction.details, backgroundPrepared: true, replacementModelCalls: 0 } }
   }
-  async function guardedReady(ctx, current = entries(ctx), extra = 0,force=false) {
+  const remainingWait=(max,deadline)=>Math.max(1,Math.min(max,Math.ceil(deadline-performance.now())))
+  async function guardedReady(ctx, current = entries(ctx), extra = 0,force=false,{manual=false,deadline=Infinity}={}) {
     const c = capacity(ctx, current)
     if (!force&&!overBudget(ctx,c) && (!c || c.observed + extra < c.inputLimit)) return null
     status(ctx, undefined)
@@ -432,19 +441,28 @@ export function registerPiCompaction(pi, options, {
         return result
       }
       const signal=ctx.signal?AbortSignal.any([sessionController.signal,ctx.signal]):sessionController.signal
-      return policy().summaryMode==='main-fork'?await run(signal):await summaryAttempt(run,signal,guardTimeoutMs)
-    } catch (error) { if (epoch === selectedEpoch) { if (state) failed(ctx); stop() }; throw error }
+      const background=policy().summaryMode==='main-fork'
+      const waitMs=remainingWait(background&&!manual?foregroundWaitMs:guardTimeoutMs,deadline)
+      try{return await summaryAttempt(run,signal,waitMs)}
+      catch(error){
+        if(background&&!signal.aborted&&error.summaryKind==='timeout'){
+          try{pi.appendEntry?.('superlcm-summary-foreground-timeout',{waitMs,observed:c?.observed??null,sourceLeaf:state?.snapshot.leafId,attempt:state?.attempt??0})}catch{}
+          throw Object.assign(Error(`等待后台摘要已达 ${Math.ceil(waitMs/1000)} 秒；输入和原文保留，后台继续准备。`),{code:waitExpired,pauseReason:'summary-wait-timeout'})
+        }
+        throw error
+      }
+    }catch(error){if(error.code!==waitExpired&&epoch===selectedEpoch){if(state)failed(ctx);stop()};throw error}
     finally{capacityWaiters.delete(waiter)}
   }
-  async function swapIdle(ctx, force = false) {
-    if (!takeoverEnabled(ctx) || swapping || !ctx.isIdle() || !state?.ready || (!force && !reached(ctx, policy().ratio) && !danger(ctx))) return false
+  async function swapIdle(ctx, force = false, deadline=Infinity) {
+    if (performance.now()>=deadline||!takeoverEnabled(ctx) || swapping || !ctx.isIdle() || !state?.ready || (!force && !reached(ctx, policy().ratio) && !danger(ctx))) return false
     const selectedEpoch = epoch, selectedState = state, token = {}; swapping = token
     try {
       await summaryAttempt(signal => abortable(new Promise((resolve, reject) => {
         try { ctx.compact({ onComplete: () => { if (epoch === selectedEpoch && !signal.aborted) { reportReplacement(ctx); if (state === selectedState) stop() }; resolve() },
           onError: reject }) }
         catch (error) { reject(error) }
-      }), signal), sessionController.signal, guardTimeoutMs)
+      }), signal), sessionController.signal, remainingWait(guardTimeoutMs,deadline))
       return epoch === selectedEpoch && signature(ctx) === selectedState.snapshot.signature
     } catch (error) {
       if (epoch === selectedEpoch && state === selectedState) { failed(ctx); notice(ctx, error.message); pause(ctx) }
@@ -472,7 +490,7 @@ export function registerPiCompaction(pi, options, {
         }
         if(event.reason==='manual')clearRetries() // Explicit /compact may retry a stopped job once.
         prepare(recovery,true)
-        compaction=await guardedReady(recovery,entries(ctx),0,true)
+        compaction=await guardedReady(recovery,entries(ctx),0,true,{manual:event.reason==='manual'})
       }
       if (epoch !== selectedEpoch) return { cancel: true }
       if (compaction) {
@@ -503,9 +521,7 @@ export function registerPiCompaction(pi, options, {
       if(ctx.signal?.aborted)return
       const current=event.context?.contextEntries,budget=current&&capacity(ctx,current),pressure=overBudget(ctx,budget)
       if(takeoverEnabled(ctx)&&current&&(reached(ctx,policy().ratio,budget)||pressure)){
-        let compaction=await ready(ctx,current)
-        if(epoch!==selectedEpoch)return
-        if(!compaction&&pressure)compaction=await guardedReady(ctx,current)
+        const compaction=pressure?await guardedReady(ctx,current):await ready(ctx,current,ctx.signal)
         if(epoch!==selectedEpoch)return
         if(compaction)return boundaryDraft(event,ctx,compaction)
         if(pressure){pause(ctx);return}
@@ -513,7 +529,7 @@ export function registerPiCompaction(pi, options, {
       // The native projection can differ from a hook's proposed entries;
       // only reuse this budget above, where the decision uses these entries.
       prepare(ctx) // fire-and-forget while the foreground still fits
-    } catch (error) { if (epoch !== selectedEpoch) return; notice(ctx, error.message); if (danger(ctx)) pause(ctx) }
+    } catch (error) { if (epoch !== selectedEpoch) return; notice(ctx, error.message); if (danger(ctx)) pause(ctx,error.pauseReason) }
   })
   for (const name of ['agent_settled', 'model_select', 'session_start']) pi.on(name, (_event, ctx) => {
     const nextModel = modelIdentity(ctx)
@@ -539,6 +555,7 @@ export function registerPiCompaction(pi, options, {
       return { action: 'handled' }
     }
     try {
+    const deadline=policy().summaryMode==='main-fork'?performance.now()+foregroundWaitMs:Infinity
     const c=capacity(ctx)
     if (retryAfter === Infinity && !blockedPayload && unsafeInput(c)) clearRetries()
     prepare(ctx,false,c)
@@ -546,9 +563,13 @@ export function registerPiCompaction(pi, options, {
       preserve() // Preserve the input before any cancellable capacity wait.
       if (c && pending + c.fixed >= c.inputLimit) return defer()
       let result
-      try { result = await guardedReady(ctx, entries(ctx), pending) } catch (error) { notice(ctx, error.message) }
+      try { result = await guardedReady(ctx, entries(ctx), pending,false,{deadline}) } catch (error) {
+        if(epoch!==selectedEpoch)return {action:'handled'}
+        notice(ctx,error.message)
+        if(error.code===waitExpired)return {action:'handled'}
+      }
       if (epoch !== selectedEpoch) return { action: 'handled' }
-      if (result) await swapIdle(ctx, true)
+      if (result) await swapIdle(ctx, true,deadline)
       if (epoch !== selectedEpoch) return { action: 'handled' }
       if (!result || unsafeInput()) {
         if(!result&&policy().summaryMode==='main-fork'&&!capture&&!ctx.signal?.aborted){captureRecovery=true;return}
@@ -559,7 +580,7 @@ export function registerPiCompaction(pi, options, {
       return
     }
     if (takeoverEnabled(ctx) && state?.ready && (reached(ctx, policy().ratio,c) || overBudget(ctx,c))) {
-      preserve(); const swapped = await swapIdle(ctx)
+      preserve(); const swapped = await swapIdle(ctx,false,deadline)
       if (epoch !== selectedEpoch) return { action: 'handled' }
       if (!swapped) return defer()
     }

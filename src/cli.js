@@ -107,7 +107,7 @@ else if (['pi-prepare','pi-stage','pi-ready','pi-compact'].includes(command)) {
     if(command==='pi-compact')throw Error('Pi 接管已改为后台准备，请重新加载旧版 Pi 扩展')
     process.stdout.write(JSON.stringify({prepared:command==='pi-stage'?stagePi(store,input):command==='pi-prepare'?await preparePi(store,input):readPreparedPi(store,input)})+'\n')
   } catch(error) {
-    process.stdout.write(JSON.stringify({error:error.message})+'\n');process.exitCode=1
+    process.stdout.write(JSON.stringify({error:error.message,...(error.code==='SUPERLCM_PI_DRAFT_SUPERSEDED'?{code:error.code}:{})})+'\n');process.exitCode=1
   } finally {store.close()}
 }
 else if (command==='pi-policy') {

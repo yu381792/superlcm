@@ -861,7 +861,7 @@ export class ClaudeStore {
       for (const id of deliveries) { this.db.prepare('DELETE FROM delivery_packets WHERE id=?').run(id); this.db.prepare('DELETE FROM deliveries WHERE id=?').run(id) }
       const exists=table=>!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)
       if(exists('fork_summary_plans'))this.db.prepare('DELETE FROM fork_summary_plans WHERE run_id IN (SELECT id FROM summary_runs WHERE session=?)').run(session)
-      for(const table of ['pi_compaction_chunks','pi_prepared_compactions','pi_rejected_chunks','fork_parent_variants','fork_summary_receipts',
+      for(const table of ['pi_compaction_chunks','pi_prepared_compactions','pi_draft_publication','pi_rejected_chunks','fork_parent_variants','fork_summary_receipts',
         'claude_host_drafts','claude_compaction_rescues','host_summary_claims','summary_runs','summary_errors','compaction_diagnostics','compaction_history','takeover_runs',
         'dsh_mirrors','dsh_event_digests','dsh_activity','dsh_legacy_sources','dsh_node_sources','dsh_shared_nodes','dsh_record_kinds','dsh_record_revisions','dsh_revision_scan'])
         if(exists(table))this.db.prepare(`DELETE FROM ${table} WHERE session=?`).run(session)

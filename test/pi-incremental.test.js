@@ -9,7 +9,7 @@ import {findCli} from '../src/runtime.js'
 import {ClaudeStore} from '../src/store.js'
 import {makePiSnapshot} from '../src/pi-snapshot.js'
 import {piCompactedContext,summarizePiFork} from '../src/pi-fork.js'
-import {stagePi,preparePi,savePiPolicy,readPiPolicy} from '../src/pi-compaction.js'
+import {stagePi,preparePi,readPreparedPi,savePiPolicy,readPiPolicy} from '../src/pi-compaction.js'
 import {forkTreePlan,parseForkTree} from '../src/fork-summary.js'
 let root=dirname(realpathSync(findCli('pi')))
 while(!existsSync(join(root,'package.json'))){const parent=dirname(root);if(parent===root)throw Error('Pi SDK package not found');root=parent}
@@ -41,7 +41,7 @@ function fixture(t,{stableSummaries=false}={}){
   const messages=raw?projection:sdk.convertToLlm(projection),capture={model,messages,payload:{model:'scripted',messages:sdk.convertToLlm(messages),max_tokens:50000}}
   let staged
   const forkSummary=await summarizePiFork(ctx,snapshot,capture,{stage:async()=>staged=stagePi(store,snapshot,{env})})
-  const input={...snapshot,forkSummary,forkRevision:staged.revision}
+  const input={...snapshot,forkSummary,forkRevision:staged.revision,draftPublication:staged.draftPublication}
   const prepared=prepare?await preparePi(store,input,{env}):null
   return {snapshot,forkSummary,prepared,before,input}
  }
@@ -59,6 +59,17 @@ test('bulk Pi verification uses an exact fallback and refuses corrupt originals 
  corrupt(source)
  assert.throws(()=>[...f.store.exactEvents(session)],/exact expansion refused/)
  assert.throws(()=>stagePi(f.store,snapshot,{env:f.env}),/exact expansion refused/)
+})
+
+test('a main-fork worker keeps its publication order across staging, inference and delayed save',async t=>{
+ const f=fixture(t),second=new ClaudeStore(f.store.dir);t.after(()=>second.close());f.append(1)
+ const {input:late}=await f.generate({prepare:false})
+ const next={...late,draftKey:'8'.repeat(64)}
+ next.draftPublication=stagePi(second,next,{env:f.env}).draftPublication
+ const current=await preparePi(second,next,{env:f.env})
+ await assert.rejects(preparePi(f.store,late,{env:f.env}),{code:'SUPERLCM_PI_DRAFT_SUPERSEDED'})
+ assert.deepEqual(readPreparedPi(f.store,next,{env:f.env}),current)
+ assert.equal(readPreparedPi(f.store,late,{env:f.env}),null)
 })
 
 test('Pi reuses immutable blocks and merges across 24 native compactions without an overview tower',async t=>{

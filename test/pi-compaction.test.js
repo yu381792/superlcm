@@ -76,6 +76,36 @@ test('broken Pi prepared JSON is discarded without repurchasing valid chunks',as
   }
   assert.equal(calls,1,'valid source pieces remain reusable')
 })
+test('a late Pi worker cannot replace a newer ready draft across store connections',async t=>{
+ const f=fixture(t),second=new ClaudeStore(f.store.dir);t.after(()=>second.close())
+ const oldInput={...f.input,draftKey:'a'.repeat(64)},newInput={...f.input,draftKey:'b'.repeat(64)}
+ let entered,release
+ const started=new Promise(resolve=>entered=resolve),gate=new Promise(resolve=>release=resolve)
+ const older=preparePi(f.store,oldInput,{env:f.env,summarize:async()=>{entered();await gate;return summary}})
+ const rejected=assert.rejects(older,{code:'SUPERLCM_PI_DRAFT_SUPERSEDED'})
+ await started
+ try{
+  const newer=await preparePi(second,newInput,{env:f.env,summarize:async()=>summary})
+  assert.deepEqual(readPreparedPi(f.store,newInput,{env:f.env}),newer)
+  release();await rejected
+  assert.deepEqual(readPreparedPi(f.store,newInput,{env:f.env}),newer)
+  assert.equal(readPreparedPi(f.store,oldInput,{env:f.env}),null)
+ }finally{release();await rejected}
+})
+
+test('Pi rolls back both draft publication and retirement if the swap fails',async t=>{
+ const f=fixture(t),second=new ClaudeStore(f.store.dir);t.after(()=>second.close())
+ const oldInput={...f.input,draftKey:'a'.repeat(64)},newInput={...f.input,draftKey:'b'.repeat(64)}
+ const options={env:f.env,summarize:async()=>summary},prior=await preparePi(f.store,oldInput,options)
+ second.db.exec("CREATE TEMP TRIGGER fail_retirement BEFORE DELETE ON pi_prepared_compactions BEGIN SELECT RAISE(ABORT,'retirement fault'); END")
+ await assert.rejects(preparePi(second,newInput,options),/retirement fault/)
+ assert.deepEqual(readPreparedPi(f.store,oldInput,{env:f.env}),prior)
+ assert.equal(readPreparedPi(f.store,newInput,{env:f.env}),null)
+ second.db.exec('DROP TRIGGER fail_retirement')
+ assert.ok((await preparePi(second,newInput,options)).compaction)
+ assert.equal(readPreparedPi(f.store,oldInput,{env:f.env}),null)
+})
+
 test('Pi lookup can recover the completed earlier prefix without invoking a model',async t=>{
  const f=fixture(t);f.input.draftKey='9'.repeat(64);f.input.signature='fixture-signature';f.input.prefixDigest='fixture-prefix'
  let calls=0
@@ -176,7 +206,7 @@ test('Pi API summary receives visible shell commands and failure details but nev
 })
 const runtimeCleanups=new Set()
 afterEach(()=>{for(const close of runtimeCleanups)close();runtimeCleanups.clear()})
-function runtime({ tokens = 70000, idle = false, responder, compactEffect, guardTimeoutMs,attemptTimeoutMs,fork, readPolicy = () => ({ enabled: true, ratio: .8 }) } = {}) {
+function runtime({ tokens = 70000, idle = false, responder, compactEffect, guardTimeoutMs,foregroundWaitMs,attemptTimeoutMs,fork, readPolicy = () => ({ enabled: true, ratio: .8 }) } = {}) {
   const handlers = new Map(), commands = [], draft = {}, settings = { compaction: { keepRecentTokens: 512 } }
   const rows = [
     { sourceEntry: { id: 'u1', type: 'message' }, messages: [{ role: 'user', content: 'Original request. ' + 'constraint '.repeat(1000) }] },
@@ -185,7 +215,7 @@ function runtime({ tokens = 70000, idle = false, responder, compactEffect, guard
     { sourceEntry: { id: 'a2', type: 'message' }, messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Keep newest assistant. '.repeat(100) }] }] },
   ]
   let compactCalls = 0, abortCalls = 0, api = null, resolvePrepare, rejectPrepare
-  const deferredInputs = []
+  const deferredInputs = [],preparationEvents=[]
   const pending = new Promise((resolve, reject) => { resolvePrepare = resolve; rejectPrepare = reject })
   const ctx = { tokens, idle, model: { contextWindow: 100000, provider: 'test', id: 'chat' }, isIdle: () => ctx.idle,
     getContextUsage: () => ({ tokens: ctx.tokens }),
@@ -211,13 +241,13 @@ function runtime({ tokens = 70000, idle = false, responder, compactEffect, guard
       return capturePiContext(context,messages,undefined,armController.signal).then(c=>dispatch({payload:c.payload},context)).catch(()=>undefined)
     },disarm(){armController?.abort(Error('Pi 会话已切换或结束'))},close(){armController?.abort()}}
   }
-  api = registerPiCompaction({ on: (name, fn) => handlers.set(name, fn), getSettings: () => settings, registerCommand() {}, appendEntry: (type, data) => deferredInputs.push({ type, data }) }, { home: '/unused' }, { policy: readPolicy, request, guardTimeoutMs,attemptTimeoutMs,fork,createBoundary })
+  api = registerPiCompaction({ on: (name, fn) => handlers.set(name, fn), getSettings: () => settings, registerCommand() {}, appendEntry: (type, data) => (['superlcm-summary-prepared','superlcm-summary-foreground-timeout'].includes(type)?preparationEvents:deferredInputs).push({ type, data }) }, { home: '/unused' }, { policy: readPolicy, request, guardTimeoutMs,foregroundWaitMs,attemptTimeoutMs,fork,createBoundary })
   runtimeCleanups.add(()=>handlers.get('session_shutdown')())
   const complete = async () => {
     draft.prepared = { draftKey: draft.snapshot.draftKey, compaction: { summary, firstKeptEntryId: draft.snapshot.firstKeptEntryId, tokensBefore: 70000, details: { model: 'fixture-luna' } } }
     resolvePrepare(draft.prepared); await api.getState()?.promise
   }
-  return { handlers, commands, ctx, rows, api, draft, settings, complete, rejectPrepare, deferredInputs, get compactCalls() { return compactCalls }, get abortCalls() { return abortCalls } }
+  return { handlers, commands, ctx, rows, api, draft, settings, complete, rejectPrepare, deferredInputs, preparationEvents, get compactCalls() { return compactCalls }, get abortCalls() { return abortCalls } }
 }
 const turn = r => r.handlers.get('turn_end')({ entries: [], context: { contextEntries: r.rows } }, r.ctx)
 test('Pi announces replacement only after its checkpoint exists, once across lifecycle hooks',async()=>{
@@ -634,9 +664,9 @@ test('Pi safe target crossing does not wait for unfinished preparation at the re
  }finally{release();r.handlers.get('session_shutdown')();await work}
 })
 
-test('Pi retries independently past fifty minutes and keeps pressure waiting until the eighth attempt succeeds',async t=>{
+test('Pi stops foreground pressure waiting while the same background job retries until its eighth attempt',async t=>{
  let release,settled=false,prepared;const gate=new Promise(resolve=>release=resolve),captures=[],notices=[]
- const r=runtime({readPolicy:mainForkPolicy,guardTimeoutMs:20,
+ const r=runtime({readPolicy:mainForkPolicy,foregroundWaitMs:25,
   responder:async(opts,snap)=>opts.command==='pi-stage'?{revision:'fixed'}:opts.command==='pi-prepare'?(prepared={compaction:{summary,firstKeptEntryId:snap.firstKeptEntryId}}):prepared||null,
   fork:async(ctx,snap,capture,{signal,stage})=>{
    const n=captures.length;captures.push(capture);await stage()
@@ -651,13 +681,23 @@ test('Pi retries independently past fifty minutes and keeps pressure waiting unt
   r.ctx.model.maxTokens=50000
   r.rows[0].messages[0].content='compressible history '.repeat(10000)
   t.mock.timers.enable({apis:['setTimeout','Date']})
+  const activity=new AbortController(),abort=r.ctx.abort.bind(r.ctx)
+  r.ctx.signal=activity.signal;r.ctx.abort=()=>{abort();activity.abort()}
   captureRuntime(r);await until(()=>captures.length===1)
   r.ctx.tokens=80000;waiting=turn(r).then(result=>{settled=true;return result})
   captureRuntime(r,{messages:[{role:'user',content:'NEWER CAPTURE'}],max_tokens:50000})
+  await tick()
+  const job=r.api.getState();t.mock.timers.tick(25)
+  assert.equal(await waiting,undefined);assert.equal(settled,true)
+  assert.equal(r.abortCalls,1);assert.equal(activity.signal.aborted,true)
+  r.handlers.get('agent_settled')({aborted:true},r.ctx)
+  assert.equal(r.api.getState(),job);assert.equal(job.controller.signal.aborted,false)
+  r.ctx.signal=new AbortController().signal
+  assert.deepEqual(r.preparationEvents.map(e=>e.type),['superlcm-summary-foreground-timeout'])
   for(let n=1;n<=7;n++){
    if(n<=5)t.mock.timers.tick(600001)
    await until(()=>r.api.getState()?.retryAt)
-   assert.equal(settled,false)
+   assert.equal(r.api.getState(),job)
    const current=r.api.getState();assert.equal(current.attempt,n)
    assert.equal(current.lastFailure.attempt,n)
    assert.ok(current.lastFailure.message)
@@ -665,11 +705,13 @@ test('Pi retries independently past fifty minutes and keeps pressure waiting unt
    await until(()=>captures.length===n+1)
    if(n<5)assert.equal(r.api.getState().lastFailure.attempt,n,'starting a retry keeps the last failure')
   }
-  const result=await waiting
+  await until(()=>r.api.getState()?.ready)
+  const result=await turn(r)
   assert.equal(result.entries[0].type,'compaction')
   assert.equal(r.commands.filter(c=>c==='pi-prepare').length,1)
   assert.ok(captures.every(c=>c===captures[0]),'retry uses one frozen capture')
-  assert.equal(notices.filter(text=>text.includes('正在后台准备')).length,0,'preparation is silent, including retries')
+  assert.equal(r.preparationEvents.at(-1).type,'superlcm-summary-prepared')
+  assert.equal(r.preparationEvents.at(-1).data.attempts,8)
   assert.equal(notices.filter(text=>text.startsWith('后台摘要失败：')).length,7,'each genuine failed attempt is reported once')
   release();await tick()
   assert.equal(r.commands.filter(c=>c==='pi-prepare').length,1,'late attempts never publish')
@@ -1203,6 +1245,24 @@ test('Pi pressure wait has one deadline even if the backend never resolves', asy
   assert.equal(r.abortCalls, 1)
   assert.equal(r.draft.signal.aborted, true)
   assert.equal(r.api.getState(), null)
+})
+
+test('Pi foreground timeout preserves exact input and never cancels the in-flight fork',async()=>{
+ let release,entered,prepared
+ const gate=new Promise(resolve=>release=resolve),started=new Promise(resolve=>entered=resolve)
+ const r=runtime({readPolicy:mainForkPolicy,foregroundWaitMs:20,
+  responder:async(opts,snap)=>opts.command==='pi-stage'?{revision:'fixed'}:opts.command==='pi-prepare'?(prepared={compaction:{summary,firstKeptEntryId:snap.firstKeptEntryId}}):prepared||null,
+  fork:async(_ctx,_snap,_capture,{stage})=>{await stage();entered();await gate;return {blocks:[],tree:[]}}})
+ try{
+  captureRuntime(r);await started
+  r.ctx.tokens=95000
+  const job=r.api.getState(),text='保留这次输入 including exact whitespace.  '
+  assert.deepEqual(await r.handlers.get('input')({text},r.ctx),{action:'handled'})
+  assert.equal(r.deferredInputs[0].data.text,text)
+  assert.equal(r.api.getState(),job);assert.equal(job.controller.signal.aborted,false);assert.equal(r.compactCalls,0)
+  release();await until(()=>r.api.getState()?.ready)
+  assert.equal(r.commands.filter(c=>c==='pi-prepare').length,1)
+ }finally{release();r.handlers.get('session_shutdown')()}
 })
 
 test('Pi shutdown during a pressure wait cannot purchase a replacement worker', async () => {
