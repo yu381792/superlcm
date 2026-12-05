@@ -54,22 +54,6 @@ function report(ctx, event) {
   child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: sessionId, session_file: sessionFile }));
   child.unref();
 }
-// Same report, but waits for SuperLcm's answer: a short note for the AI this turn (对话模型生成), or nothing.
-function ask(ctx, event) {
-  const sessionId = ctx.sessionManager.getSessionId(), sessionFile = ctx.sessionManager.getSessionFile();
-  if (!sessionId) return Promise.resolve({});
-  return new Promise(resolve => {
-    const child = spawn(NODE, [CLI, "pi-hook", "--home", HOME], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-    child.stdout.setEncoding("utf8");
-    let out = "";
-    const timer = setTimeout(() => { try { child.kill(); } catch {} resolve({}); }, 10000);
-    child.stdout.on("data", d => { out += d; });
-    child.on("error", () => { clearTimeout(timer); resolve({}); });
-    child.on("close", () => { clearTimeout(timer); try { resolve(JSON.parse(out) || {}); } catch { resolve({}); } });
-    child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: sessionId, session_file: sessionFile }));
-  });
-}
 export default function (pi) {
   registerPiCompaction(pi, { node: NODE, script: CLI, home: HOME });
   let client = null, connecting = null, generation = 0; const registered = new Set();
@@ -105,11 +89,8 @@ export default function (pi) {
     report(ctx,"session_start");
     try{await connect()}catch(error){ctx.ui?.notify?.("SuperLcm tools unavailable: "+error.message,"warning");}
   });
-  pi.on("before_agent_start", async (_event, ctx) => {
-    const reply = await ask(ctx, "before_agent_start");
-    if (reply.context) return { message: { customType: "superlcm", content: reply.context, display: false } };
-  });
-  for (const event of ["turn_end", "agent_settled", "session_compact"]) pi.on(event, async (_event, ctx) => report(ctx, event));
+  // Archival does not inject chat context; never wait for the index worker.
+  for (const event of ["before_agent_start", "turn_end", "agent_settled", "session_compact"]) pi.on(event, (_event, ctx) => report(ctx, event));
   pi.on("session_shutdown", async (_event, ctx) => { report(ctx, "session_shutdown"); generation++; try { client?.close(); } catch {} client = null; connecting = null; });
   pi.registerCommand("superlcm-status", { description: "Show whether SuperLcm is loaded", handler: async (_args, ctx) => {
     const tools = pi.getActiveTools().filter(n => n.startsWith("lcm_"));
