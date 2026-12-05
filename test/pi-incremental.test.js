@@ -1,7 +1,7 @@
 import './env.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtempSync,mkdirSync,readFileSync,realpathSync,existsSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,realpathSync,existsSync} from 'node:fs'
 import {dirname,join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {pathToFileURL} from 'node:url'
@@ -47,6 +47,19 @@ function fixture(t,{stableSummaries=false}={}){
  }
  return {store,manager,ctx,env,plans,append,generate}
 }
+
+test('bulk Pi verification uses an exact fallback and refuses corrupt originals before takeover',async t=>{
+ const f=fixture(t);f.append(1)
+ const {snapshot}=await f.generate(),session='pi-'+snapshot.session_id,source=snapshot.session_file,archive=f.store.archivePath(session)
+ const exact=[...f.store.exactEvents(session)],ordinal=exact.find(r=>JSON.parse(r.raw).type==='message').ordinal
+ assert.deepEqual(exact.map(r=>r.raw),f.store.eventRows(session).map(r=>f.store.exact(session,r.ordinal)))
+ const corrupt=(path)=>{const bytes=readFileSync(path),at=bytes.indexOf('Inspect original evidence');assert.ok(at>0);bytes[at]=88;writeFileSync(path,bytes)}
+ corrupt(archive)
+ assert.deepEqual([...f.store.exactEvents(session,new Set([ordinal]))],[exact[ordinal]])
+ corrupt(source)
+ assert.throws(()=>[...f.store.exactEvents(session)],/exact expansion refused/)
+ assert.throws(()=>stagePi(f.store,snapshot,{env:f.env}),/exact expansion refused/)
+})
 
 test('Pi reuses immutable blocks and merges across 24 native compactions without an overview tower',async t=>{
  const f=fixture(t),known=new Map();let merges=0,maxLevel=0,priorOverview

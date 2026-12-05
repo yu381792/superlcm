@@ -30,18 +30,21 @@ export function piSourceChunks(text, budget = 20000) {
   return chunks
 }
 function activeBranch(store, session, leafId, keptId) {
-  const entries = new Map(), rows = store.eventRows(session)
-  for (const row of rows) {
-    const entry = JSON.parse(store.exact(session, row.ordinal))
-    if (entry.id && entry.type !== 'session') entries.set(entry.id, entry)
+  const byId=new Map(),byOrdinal=new Map()
+  let last=0
+  for(const {ordinal,digest,raw} of store.exactEvents(session)){
+    last=ordinal
+    const entry=JSON.parse(raw),row={ordinal,digest,entry}
+    byOrdinal.set(ordinal,row)
+    if(entry.id&&entry.type!=='session')byId.set(entry.id,row)
   }
-  const branch = [], seen = new Set()
-  for (let id = leafId; id != null;) {
-    if (seen.has(id) || !entries.has(id)) throw Error('Pi 当前分支与已归档原文不一致')
-    seen.add(id); const entry = entries.get(id); branch.unshift(entry); id = entry.parentId
+  const branch=[],seen=new Set()
+  for(let id=leafId;id!=null;){
+    if(seen.has(id)||!byId.has(id))throw Error('Pi 当前分支与已归档原文不一致')
+    seen.add(id);const {entry}=byId.get(id);branch.push(entry);id=entry.parentId
   }
-  if (!branch.length || !seen.has(keptId)) throw Error('Pi 原文保留边界不在当前分支')
-  return { branch, last: rows.at(-1)?.ordinal ?? 0 }
+  if(!branch.length||!seen.has(keptId))throw Error('Pi 原文保留边界不在当前分支')
+  return {branch:branch.reverse(),last,byId,byOrdinal}
 }
 
 export function piPreparationRevision(store, session, env = process.env) {
@@ -55,8 +58,8 @@ export function stagePi(store, input, { env = process.env } = {}) {
   if ((!policy.enabled && !policy.summaryEnabled) || !store.integrationEnabled('pi')) throw Error('Pi 后台摘要未启用')
   const captured = capturePi(store, input, { env, automatic: true })
   if (captured.skipped) throw Error('Pi 原文归档尚未完成')
-  const {branch}=activeBranch(store, captured.session, input.leafId, input.firstKeptEntryId)
-  return { archived: true, revision: piPreparationRevision(store, captured.session, env),checkpoints:piCheckpointBlocks(store,captured.session,input,branch) }
+  const {branch,byId}=activeBranch(store, captured.session, input.leafId, input.firstKeptEntryId)
+  return { archived: true, revision: piPreparationRevision(store, captured.session, env),checkpoints:piCheckpointBlocks(store,captured.session,input,branch,byId) }
 }
 export async function compactPi(store, input, { signal, summarize = summarizeWithModel, env = process.env } = {}) {
   const policy = readPiPolicy(store.dir)
@@ -148,13 +151,13 @@ export async function compactPi(store, input, { signal, summarize = summarizeWit
     throw Error('Pi 摘要仍超出预算，保留原上下文')
   }
   // Check the archived bytes again after model work. No uncertain cut point is published.
-  activeBranch(store, session, input.leafId, input.firstKeptEntryId)
+  const verified=activeBranch(store, session, input.leafId, input.firstKeptEntryId)
   let treeDetails={},archiveRoot
   if(fork?.treeOptions?.incremental){
-    treeDetails=savePiForkTree(store,session,input,fork,piCheckpointBlocks(store,session,input,branch),()=>{valid();return true})
+    treeDetails=savePiForkTree(store,session,input,fork,piCheckpointBlocks(store,session,input,verified.branch,verified.byId),verified,()=>{valid();return true})
     archiveRoot=treeDetails.summaryRootId
   }else if(fork?.tree&&fork.blocks.every(b=>Array.isArray(b.entryIds)&&b.entryIds.length)){
-    const byId=new Map(store.eventRows(session).map(row=>[JSON.parse(store.exact(session,row.ordinal)).id,row]))
+    const {byId}=verified
     const ranges=fork.blocks.map(block=>{
       const rows=block.entryIds.map(id=>byId.get(id));if(rows.some(r=>!r))throw Error('Pi 分块原文编号已失效')
       return {first:Math.min(...rows.map(r=>r.ordinal)),last:Math.max(...rows.map(r=>r.ordinal)),rows}

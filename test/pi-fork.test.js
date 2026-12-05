@@ -187,16 +187,32 @@ test('Pi preserves the native Codex wire prefix when a system update follows the
  const inside={role:'system',content:'Keep this in-prefix update.'},outside={role:'system',content:'Do not move this later update.'}
  const source=[messages[0],first,inside,second,{...first,timestamp:3,content:'Unsummarized dialogue before the update.'},outside,{...first,timestamp:4,content:'Unsummarized dialogue after the update.'}]
  const toWire=messages=>({input:prepareResponsesPrompt(model,{messages},new Set(['openai-codex']),{supportsMidConvoSystemMessages:true}).input})
- const original=toWire(source),prefix=toWire(source.slice(0,4)).input
+ const original={...toWire(source),prompt_cache_key:snapshot.session_id},prefix=toWire(source.slice(0,4)).input
  assert.deepEqual(original.input.slice(0,prefix.length),prefix)
  let sent
  const ctx={model,modelRegistry:{streamSimple(_model,context,options){return {result:async()=>{
-  sent=await options.onPayload(toWire(context.messages))
+  assert.equal(options.sessionId,`${snapshot.session_id}:superlcm-summary`,'background fork must not replace the foreground WebSocket continuation')
+  sent=await options.onPayload({...toWire(context.messages),prompt_cache_key:options.sessionId})
+  assert.equal(sent.prompt_cache_key,original.prompt_cache_key,'keep the provider prompt-cache identity')
   return {stopReason:'stop',content:[{type:'text',text:JSON.stringify({blocks:[{index:0,summary:'# State\nInspection remains pending.'}]})}]}
  }}}}}
  const result=await summarizePiFork(ctx,{...snapshot,sourceMessages:[first,second]}, {payload:original,messages:source,model},{forcePrefix:true,stage:async()=>({checkpoints:[]})})
  assert.deepEqual(sent.input.slice(0,-1),prefix)
  assert.equal(result.prefixHash,forkHash(prefix))
+})
+
+test('native Codex summary falls back to HTTP once on an observed socket break',async()=>{
+ const model={...capture.model,api:'openai-codex-responses'},calls=[];let stages=0,transforms=0
+ const ctx={model,modelRegistry:{streamSimple(_model,context,opts){return{result:async()=>{
+  const wire=await opts.onPayload({...payload,messages:[...payload.messages,{role:'user',content:context.messages.at(-1).content}]})
+  calls.push({transport:opts.transport,wire:structuredClone(wire)})
+  wire.rewrittenBySdk=true
+  if(calls.length===1)return {stopReason:'error',errorMessage:'WebSocket closed 1012',content:[{type:'text',text:'partial summary'}],diagnostics:[{type:'provider_transport_failure',details:{phase:'after_message_stream_start'}}]}
+  return {stopReason:'stop',content:[{type:'text',text:JSON.stringify({blocks:[{index:0,summary:'# State\nInspection remains pending.'}]})}]}
+ }}}}}
+ const result=await summarizePiFork(ctx,{...snapshot,sourceMessages:[first,second]},{...capture,model,transformPayload:body=>({...body,transform:++transforms})},{stage:async()=>{stages++;return {checkpoints:[]}}})
+ assert.equal(stages,1);assert.equal(transforms,1);assert.deepEqual(calls.map(x=>x.transport),[undefined,'sse']);assert.deepEqual(calls[0].wire,calls[1].wire)
+ assert.equal(result.blocks[0].summary,'# State\nInspection remains pending.')
 })
 
 test('Pi accepts native effort metadata after the summary instruction',async()=>{

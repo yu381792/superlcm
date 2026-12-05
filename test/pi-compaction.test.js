@@ -302,6 +302,25 @@ function captureRuntime(r,payload={messages:[{role:'user',content:'captured pref
  return r.handlers.get('before_provider_request')({payload},r.ctx)
 }
 
+test('a verified native Codex burst starts preparation earlier without moving the replacement line',async()=>{
+ for(const [previous,edited,shouldStart] of [[57000,false,true],[64500,false,false],[57000,true,false]]){
+  let prepared,stages=0
+  const r=runtime({tokens:66000,readPolicy:mainForkPolicy,responder:async(opts,snap)=>{
+   if(opts.command==='pi-stage'){stages++;return {revision:'fixture'}}
+   if(opts.command==='pi-prepare')return prepared={compaction:{summary,firstKeptEntryId:snap.firstKeptEntryId}}
+   return opts.command==='pi-ready'&&!snap.allowEarlier?prepared:null
+  },fork:async(_ctx,_snap,_capture,{stage})=>{await stage();return {blocks:[],tree:[]}}})
+  Object.assign(r.ctx.model,{provider:'openai-codex',api:'openai-codex-responses',maxTokens:2048})
+  for(const [i,input] of [[1,previous],[3,65000]])Object.assign(r.rows[i].messages[0],{provider:r.ctx.model.provider,model:r.ctx.model.id,api:r.ctx.model.api,stopReason:'stop',usage:{input,output:10}})
+  if(edited)r.rows.splice(3,0,{sourceEntry:{type:'context_edit',id:'edit',targetId:'u1'},messages:[]})
+  try{
+   await captureRuntime(r,{input:[{role:'user',content:'captured'}],max_output_tokens:2048})
+   if(shouldStart){await until(()=>r.api.getState()?.ready);assert.equal(stages,1);assert.equal(await turn(r),undefined)}
+   else{await tick();assert.equal(stages,0)}
+  }finally{r.handlers.get('session_shutdown')()}
+ }
+})
+
 test('Pi never starts a branch when image blocking changes during archive staging',async()=>{
  let entered,release,sends=0
  const begun=new Promise(resolve=>entered=resolve),waiting=new Promise(resolve=>release=resolve)

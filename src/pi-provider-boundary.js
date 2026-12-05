@@ -2,15 +2,23 @@
 // extension payload chain. No provider registration, credentials or settings change.
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { clonePiPayload } from './pi-request.js'
+import { piAssistantStreamFactory, recoverPiCodexStream } from './pi-codex-stream.js'
+import { piDigest } from './pi-snapshot.js'
 
 const scope = new AsyncLocalStorage()
 export const piAuxiliaryRequest = run => scope.run('auxiliary', run)
 export const isPiAuxiliaryRequest = () => scope.getStore() === 'auxiliary'
 
-export function piProviderBoundary(onRequest) {
+export function piProviderBoundary(onRequest,{createStream}={}) {
   const installed = new Map()
-  let armed = null, closed = false, generation = 0
+  let armed = null, closed = false, generation = 0, loadingStream, retrySocket=null
+  const prime=ctx=>{
+    if(ctx.model?.api==='openai-codex-responses'&&!createStream){
+      return loadingStream??=piAssistantStreamFactory().then(make=>{createStream=make})
+    }
+  }
   return {
+    prime,
     arm(ctx) {
       if (closed) throw Error('Pi 请求边界已关闭')
       armed = null; generation++
@@ -29,7 +37,7 @@ export function piProviderBoundary(onRequest) {
           }
           const transform = options.onPayload
           if (typeof transform !== 'function') throw Error('Pi 主请求缺少完整处理链，原文保留')
-          return original.call(this, model, context, {
+          const request={
             ...options,
             onPayload: async (value, actualModel) => {
               check()
@@ -42,16 +50,27 @@ export function piProviderBoundary(onRequest) {
               check()
               return result
             },
-          })
+          }
+          const retry=retrySocket;retrySocket=null
+          if(createStream&&model.api==='openai-codex-responses'&&request.transport!=='sse'){
+            const identity=()=>{try{return piDigest([current.sessionId,model.provider,model.id,model.baseUrl,request.reasoning,context])}catch{return null}}
+            if(retry&&retry===identity())return original.call(this,model,context,{...request,transport:'sse'})
+            const send=opts=>original.call(this,model,context,opts)
+            return recoverPiCodexStream(createStream,send,model,request,check,()=>{
+              if(!closed&&generation===current.generation)retrySocket=identity()
+            })
+          }
+          return original.call(this, model, context, request)
         }
         provider.streamSimple = wrapped
         installed.set(provider, { original, wrapped })
       }
       armed = {ctx,generation,sessionId:ctx.sessionManager.getSessionId()}
+      return prime(ctx)
     },
-    disarm() { armed = null; generation++ },
+    disarm() { armed = null; retrySocket=null; generation++ },
     close() {
-      closed = true; armed = null; generation++
+      closed = true; armed = null; retrySocket=null; generation++
       for (const [provider, { original, wrapped }] of installed)
         if (provider.streamSimple === wrapped) provider.streamSimple = original
       installed.clear()

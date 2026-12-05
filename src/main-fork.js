@@ -143,16 +143,21 @@ export function saveForkTree(store,session,plan,tree,{model,usage={},branchId=nu
   try{
     if(!store.source(session)||store.isDeleted(session))throw Error('Conversation was deleted; summary not saved')
     if(!validate()||owner&&!store.ownsLease(session,owner))throw Error('摘要配置或任务归属已变化，结果未保存')
-    const claude=store.metadata(session).harness==='claude-code',unrepresented=[]
+    const harness=store.metadata(session).harness,claude=harness==='claude-code',unrepresented=[]
     // A resumed Claude branch may only see its native checkpoint after the
     // host has compacted. It cannot certify older raw messages as fully seen.
     const uncertainBefore=claude?claudeSourceBoundary(store,session,plan.originals):0
-    for(const row of plan.originals){
+    if(harness==='pi'){
+      const missing=new Map(plan.originals.map(row=>[row.ordinal,row.digest]))
+      for(const row of store.exactEvents(session,missing)){
+        if(missing.get(row.ordinal)!==row.digest)throw Error('摘要原文已变化，结果未保存')
+        missing.delete(row.ordinal)
+      }
+      if(missing.size)throw Error('摘要原文已变化，结果未保存')
+    }else for(const row of plan.originals){
       const raw=store.exact(session,row.ordinal)
       if(store.db.prepare('SELECT digest FROM events WHERE session=? AND ordinal=?').get(session,row.ordinal)?.digest!==row.digest)throw Error('摘要原文已变化，结果未保存')
-      if(claude){
-        if(hasUnrepresentedContent(raw,'jsonl',{strictRecords:true}))unrepresented.push(row.ordinal)
-      }
+      if(claude&&hasUnrepresentedContent(raw,'jsonl',{strictRecords:true}))unrepresented.push(row.ordinal)
     }
     if(claude&&supplementProof&&uncertainBefore>supplementBoundary)throw Error('对话在摘要准备时发生压缩，原文保留，等待重新准备')
     const recorded=new Set(plan.originals.map(row=>row.ordinal))

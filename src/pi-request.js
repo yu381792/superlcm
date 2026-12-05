@@ -1,6 +1,16 @@
 import { isDeepStrictEqual } from 'node:util'
 import { estimateSummaryTokens } from './summary-tokens.js'
 
+// Retry only an observed socket interruption, never auth, quota, a context
+// rejection, or an upstream instruction that explicitly refuses replay.
+export function piCodexSocketInterrupted(result) {
+  if(result?.stopReason!=='error')return false
+  const message=String(result.errorMessage||'')
+  if(/upstream_reset_replay_refused|rate.limit|quota|usage.limit|\b(?:401|403|429)\b|auth|token.*expired/i.test(message))return false
+  return /websocket (?:error|closed|idle timeout|stream closed)/i.test(message)&&result.diagnostics?.some(d=>
+    d?.type==='provider_transport_failure'&&d.details?.phase==='after_message_stream_start'&&!d.details?.fallbackTransport)===true
+}
+
 // Google places the live request signal inside its payload. structuredClone
 // turns it into {}, which is not an AbortSignal and cannot be sent back to SDKs.
 export function clonePiPayload(payload) {
@@ -107,6 +117,26 @@ function validReceiptMessage(message,model) {
   const paidInput=parts[0]+parts[2]+parts[3]
   const total=Math.max(Number.isSafeInteger(u.totalTokens)?u.totalTokens:0,paidInput+parts[1])
   return {paidInput,output:parts[1],total}
+}
+
+// A recent real burst can justify starting the same draft one request early.
+// Never infer growth across a context edit, compaction, or model change.
+export function recentPiInputGrowth(entries,model) {
+  let latest
+  for(let i=entries.length-1;i>=0;i--){
+    if(['compaction','context_edit','model_change'].includes(entries[i].sourceEntry?.type))break
+    const messages=entries[i].messages||[]
+    for(let j=messages.length-1;j>=0;j--){
+      const m=messages[j]
+      if(m?.role!=='assistant'||['aborted','error'].includes(m.stopReason))continue
+      if(m.provider!==model.provider||m.model!==model.id||m.api!==model.api)return 0
+      const receipt=validReceiptMessage(m,model)
+      if(!receipt)continue
+      if(latest!==undefined)return Math.max(0,latest-receipt.paidInput)
+      latest=receipt.paidInput
+    }
+  }
+  return 0
 }
 
 function invalidatedAfterAnchor(entries,anchor,branch) {

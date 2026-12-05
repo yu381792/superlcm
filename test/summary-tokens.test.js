@@ -7,7 +7,7 @@ import {join} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {ClaudeStore} from '../src/store.js'
 import {summaryWork,summaryEstimate,buildHierarchy,segmentMessages} from '../src/summarize.js'
-import {estimateSummaryTokens,takeTokenPrefix,takeTokenSuffix} from '../src/summary-tokens.js'
+import {summaryTokenUnits,estimateSummaryTokens,takeTokenPrefix,takeTokenSuffix} from '../src/summary-tokens.js'
 const fixture=t=>{const dir=mkdtempSync(join(tmpdir(),'slcm-token-budget-')),store=new ClaudeStore(join(dir,'archive'));t.after(()=>store.close());return {dir,store}}
 const ingest=({dir,store},id,texts)=>{const file=join(dir,id+'.jsonl');writeFileSync(file,texts.map(content=>JSON.stringify({role:'user',content})).join('\n')+'\n');store.ingest(id,file);return file}
 const options={batchSize:10000}
@@ -16,6 +16,16 @@ test('Unicode token estimates and excerpts account for CJK and keep complete sur
   for(const text of [takeTokenPrefix('a😀中文z',3),takeTokenSuffix('a😀中文z',3)]) {
     assert.ok(estimateSummaryTokens(text)<=3);assert.equal(text.isWellFormed(),true)
   }
+})
+test('fast token accounting preserves exact Unicode weights',()=>{
+ const east=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uffef]/u
+ for(let base=0;base<0x110000;base+=4096){
+  const text=Array.from({length:4096},(_,i)=>String.fromCodePoint(base+i)).join('!')
+  let need=0
+  for(const c of text)need+=east.test(c)?6:c.codePointAt(0)>0xffff?8:1
+  assert.equal(summaryTokenUnits(text),need)
+ }
+ assert.equal(summaryTokenUnits('ASCII\0\nonly'),11)
 })
 test('20K token settings persist and old character settings migrate without being reinterpreted',t=>{
   const dir=mkdtempSync(join(tmpdir(),'slcm-old-tuning-'));mkdirSync(dir,{recursive:true})

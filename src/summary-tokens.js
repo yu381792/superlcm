@@ -3,9 +3,19 @@
 // These are planning estimates, not a provider's measured billing tokens.
 const eastAsian=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uffef]/u
 const units=char=>eastAsian.test(char)?6:char.codePointAt(0)>0xffff?8:1
+const nonAscii=/[^\x00-\x7f]/
 export function summaryTokenUnits(text) {
-  let total=0
-  for(const char of text)total+=units(char)
+  let total=text.length
+  if(!nonAscii.test(text))return total
+  for(let i=0;i<text.length;i++){
+    const a=text.charCodeAt(i)
+    if(a<128)continue
+    if(a>=0xd800&&a<=0xdbff&&i+1<text.length){
+      const b=text.charCodeAt(i+1)
+      if(b>=0xdc00&&b<=0xdfff){total+=eastAsian.test(text.slice(i,i+2))?4:6;i++;continue}
+    }
+    if(eastAsian.test(text[i]))total+=5
+  }
   return total
 }
 export function estimateSummaryTokens(text) {return Math.ceil(summaryTokenUnits(text)/4)}

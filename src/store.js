@@ -1041,6 +1041,28 @@ export class ClaudeStore {
     }
     throw new Error('Raw transcript changed: exact expansion refused')
   }
+  // Bulk readers reuse open descriptors and one index query. Each record still
+  // needs its own digest match, including when it falls back to the archive.
+  *exactEvents(session,ordinals) {
+    if(!this.source(session))throw new Error('Unknown source event')
+    const files=this.#originals(session).map(path=>({path}))
+    if(!files.length)throw new Error('Original transcript is missing and no archived copy exists')
+    try{
+      const rows=this.db.prepare('SELECT ordinal,start,end,digest FROM events WHERE session=? ORDER BY ordinal')
+      for(const row of rows.iterate(session)){
+        if(ordinals&&!ordinals.has(row.ordinal))continue
+        let actual
+        for(const file of files){
+          if(file.fd===undefined){file.fd=openSync(file.path,'r');file.size=fstatSync(file.fd).size}
+          actual=this.#readRange(file.fd,row.start,row.end,file.size)
+          if(actual?.digest===row.digest)break
+          actual=null
+        }
+        if(!actual)throw new Error('Raw transcript changed: exact expansion refused')
+        yield {ordinal:row.ordinal,digest:row.digest,raw:actual.raw.toString('utf8')}
+      }
+    }finally{for(const {fd} of files)if(fd!==undefined)closeSync(fd)}
+  }
   readEvent(session, ordinal, charOffset = 0, maxChars = 12000) {
     if (!Number.isSafeInteger(ordinal) || ordinal < 0) throw new Error('Invalid event ordinal')
     if (!Number.isSafeInteger(charOffset) || charOffset < 0) throw new Error('Invalid character offset')

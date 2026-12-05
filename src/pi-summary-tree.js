@@ -45,10 +45,9 @@ function legacyFrontier(store,session,entry,byId){
     return found
   })
 }
-export function piCheckpointBlocks(store,session,input,branch){
+export function piCheckpointBlocks(store,session,input,branch,byId){
   const selected=new Set(input.sourceEntryIds||[]),candidates=branch.filter(e=>e.type==='compaction'&&selected.has(e.id))
   if(!candidates.length)return []
-  const rows=store.eventRows(session).map(row=>({...row,entry:JSON.parse(store.exact(session,row.ordinal))})),byId=new Map(rows.filter(r=>r.entry.id).map(r=>[r.entry.id,r]))
   const checkpoints=[]
   for(const entry of candidates){
     let blocks
@@ -85,8 +84,8 @@ export function piArchiveDirectory(store,session,code,rootId){
   return renderArchiveDirectory(`用 lcm_outline ${JSON.stringify({conversation:'#'+code,node:rootId})} 查看此处目录；把 node 换为下列节点 ID 可继续展开，叶节点指向原文记录。`, ids.map(id=>store.node(session,id)))
 }
 
-export function savePiForkTree(store,session,input,fork,checkpoints,valid){
-  const rows=store.eventRows(session),byOrdinal=new Map(rows.map(r=>[r.ordinal,r])),byId=new Map(rows.map(r=>[JSON.parse(store.exact(session,r.ordinal)).id,r]))
+export function savePiForkTree(store,session,input,fork,checkpoints,{byOrdinal,byId},valid){
+  const selected=new Set(input.sourceEntryIds)
   const used=new Set(),ranges=fork.blocks.map(block=>{
     let sourceRecords
     if(block.frozenEntryId){
@@ -96,7 +95,7 @@ export function savePiForkTree(store,session,input,fork,checkpoints,valid){
     }else{
       if(block.frozenSummary!==undefined||block.archiveId)throw Error('Pi 新分块不能声明旧摘要身份')
       if(!Array.isArray(block.entryIds)||!block.entryIds.length)throw Error('Pi 新分块缺少原文编号')
-      sourceRecords=block.entryIds.map(id=>{const row=byId.get(id);if(!row||!input.sourceEntryIds.includes(id))throw Error('Pi 分块原文编号已失效');return row.ordinal})
+      sourceRecords=block.entryIds.map(id=>{const row=byId.get(id);if(!row||!selected.has(id))throw Error('Pi 分块原文编号已失效');return row.ordinal})
     }
     return sorted(sourceRecords)
   })

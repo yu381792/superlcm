@@ -5,7 +5,7 @@ import { readPiPolicy } from './pi-compaction-policy.js'
 import { makePiSnapshot, snapshotMatches, piSignature,piDigest, serializePiMessages,estimatePiMessages,piDialogueMessages } from './pi-snapshot.js'
 import { estimateSummaryTokens } from './summary-tokens.js'
 import { abortable, summaryAttempt } from './summary-attempt.js'
-import { estimatePiRequest,estimatePiWireWithReceipt,measuredPiContextTokens,fixedPiRequestTokens, piOutputReserve,piWindowSafety,piCompletionBudget,limitPiOutput } from './pi-request.js'
+import { estimatePiRequest,estimatePiWireWithReceipt,measuredPiContextTokens,recentPiInputGrowth,fixedPiRequestTokens, piOutputReserve,piWindowSafety,piCompletionBudget,limitPiOutput } from './pi-request.js'
 import { checkedSummary } from './summary-policy.js'
 import { piProviderBoundary, isPiAuxiliaryRequest } from './pi-provider-boundary.js'
 export { serializePiMessages } from './pi-snapshot.js'
@@ -175,13 +175,14 @@ export function registerPiCompaction(pi, options, {
   const valid = (ctx, current = entries(ctx)) => state && snapshotMatches(state.snapshot, current, signature(ctx))
   const usage = ctx => ({ tokens: ctx.getContextUsage()?.tokens, window: ctx.model?.contextWindow })
   const fixedRequestTokens=payload=>fixedPiRequestTokens(payload)
-  const reached = (ctx, ratio) => { const u = usage(ctx),tokens=capacity(ctx)?.observed||0; return Number.isFinite(u.window) && u.window > 0 && tokens >= u.window * ratio }
+  const reached = (ctx, ratio, budget=capacity(ctx)) => !!budget && budget.observed >= ctx.model.contextWindow * ratio
   function capacity(ctx, current = entries(ctx)) {
     activeModel ??= modelIdentity(ctx)
     const u = usage(ctx)
     if (!Number.isFinite(u.window) || u.window <= 0) return null
     const reserve = Number.isFinite(ctx.model?.maxTokens) ? Math.max(0, ctx.model.maxTokens) : Math.min(16384, u.window * .1)
-    const inputLimit = Math.max(0, u.window - piCompletionBudget(ctx.model,policy().ratio,reserve) - piWindowSafety(ctx.model,policy().ratio))
+    const {ratio}=policy()
+    const inputLimit = Math.max(0, u.window - piCompletionBudget(ctx.model,ratio,reserve) - piWindowSafety(ctx.model,ratio))
     const whole = estimatePiMessages(piDialogueMessages(current),ctx.model)
     const active = pi.getActiveTools?.(), tools = (pi.getAllTools?.() || []).filter(t => !active || active.includes(t.name))
     const declared = Math.max(estimateSummaryTokens(ctx.getSystemPrompt?.() || '') + estimateSummaryTokens(JSON.stringify(tools)),estimatePiMessages(current.flatMap(e=>e.messages.filter(m=>m.role==='system'))))
@@ -195,12 +196,10 @@ export function registerPiCompaction(pi, options, {
     // reserve them for cold starts, rather than aborting a measured safe turn.
     const hasReceipt=current.some(e=>e.messages.some(m=>m.role==='assistant'&&!['error','aborted'].includes(m.stopReason)&&['input','output','cacheRead','cacheWrite'].some(k=>m.usage?.[k]>0)))
     const observed=hasReceipt&&Number.isFinite(measured)&&measured>0?Math.max(measured,declared):estimated
-    return { inputLimit, guard: Math.min(u.window * Math.max(.9,policy().ratio), inputLimit), fixed, estimated,observed }
+    return { inputLimit, guard: Math.min(u.window * Math.max(.9,ratio), inputLimit), fixed, estimated,observed }
   }
-  const danger = (ctx, current = entries(ctx)) => {
-    const c = capacity(ctx, current)
-    return c && (usage(ctx).tokens >= c.guard || c.observed >= c.inputLimit)
-  }
+  const overBudget = (ctx,c) => !!c && (usage(ctx).tokens >= c.guard || c.observed >= c.inputLimit)
+  const danger = (ctx,current) => overBudget(ctx,capacity(ctx,current))
   const wireInput = (ctx,payload,c=capacity(ctx),history=capture?.messages) => {
     const calibrated=foregroundCapture?.signature===signature(ctx)?estimatePiWireWithReceipt(payload,foregroundCapture,entries(ctx),c?.observed,ctx.model):null
     return calibrated??estimatePiRequest(payload,{history,model:ctx.model})
@@ -229,7 +228,7 @@ export function registerPiCompaction(pi, options, {
     const next = makeSnapshot(ctx, p, settings())
     return !!next && next.firstKeptEntryId !== snap.firstKeptEntryId && (next.sourceTokens ?? 0) - (snap.sourceTokens ?? 0) >= Math.min(u.window * .1, 40000)
   }
-  function prepare(ctx, force = false) {
+  function prepare(ctx, force = false, requestBudget) {
     try {
       reportReplacement(ctx)
       bindActivity(ctx)
@@ -242,8 +241,19 @@ export function registerPiCompaction(pi, options, {
       }
       if (retrySignature && retrySignature !== signature(ctx)) clearRetries()
       if(retryAfter===Infinity&&blockedPayload&&capture?.payload&&blockedPayload!==piDigest(capture.payload))clearRetries()
-      if (state || Date.now() < retryAfter || (!force && !reached(ctx, Math.round((p.ratio-.1)*1e12)/1e12))) return
-      const available=force?capacity(ctx):null
+      if(state||Date.now()<retryAfter)return
+      const budget=requestBudget??capacity(ctx)
+      if(!force){
+        const threshold=Math.round((p.ratio-.1)*1e12)/1e12
+        if(!reached(ctx,threshold,budget)){
+          const window=ctx.model?.contextWindow
+          // Only move preparation forward when one recent paid-input burst
+          // could consume the remaining lead. Keep replacement and guards intact.
+          if(p.summaryMode!=='main-fork'||ctx.model?.api!=='openai-codex-responses'||
+            !reached(ctx,threshold-.05,budget)||budget.observed+recentPiInputGrowth(entries(ctx),ctx.model)<window*threshold)return
+        }
+      }
+      const available=force?budget:null
       const keepLimit=available?Math.max(0,Math.floor((available.inputLimit-available.fixed)/2)):Infinity
       let snapshot = makeSnapshot(ctx, p, settings(),{keepLimit})
       if (!snapshot) return
@@ -401,7 +411,7 @@ export function registerPiCompaction(pi, options, {
   }
   async function guardedReady(ctx, current = entries(ctx), extra = 0,force=false) {
     const c = capacity(ctx, current)
-    if (!force&&!danger(ctx, current) && (!c || c.observed + extra < c.inputLimit)) return null
+    if (!force&&!overBudget(ctx,c) && (!c || c.observed + extra < c.inputLimit)) return null
     status(ctx, undefined)
     const selectedEpoch = epoch
     const waiter={};capacityWaiters.add(waiter)
@@ -491,8 +501,8 @@ export function registerPiCompaction(pi, options, {
           return boundaryDraft(event,ctx,selected.compaction,true)
       }
       if(ctx.signal?.aborted)return
-      const current=event.context?.contextEntries,pressure=current&&danger(ctx,current)
-      if(takeoverEnabled(ctx)&&current&&(reached(ctx,policy().ratio)||pressure)){
+      const current=event.context?.contextEntries,budget=current&&capacity(ctx,current),pressure=overBudget(ctx,budget)
+      if(takeoverEnabled(ctx)&&current&&(reached(ctx,policy().ratio,budget)||pressure)){
         let compaction=await ready(ctx,current)
         if(epoch!==selectedEpoch)return
         if(!compaction&&pressure)compaction=await guardedReady(ctx,current)
@@ -500,6 +510,8 @@ export function registerPiCompaction(pi, options, {
         if(compaction)return boundaryDraft(event,ctx,compaction)
         if(pressure){pause(ctx);return}
       }
+      // The native projection can differ from a hook's proposed entries;
+      // only reuse this budget above, where the decision uses these entries.
       prepare(ctx) // fire-and-forget while the foreground still fits
     } catch (error) { if (epoch !== selectedEpoch) return; notice(ctx, error.message); if (danger(ctx)) pause(ctx) }
   })
@@ -507,6 +519,7 @@ export function registerPiCompaction(pi, options, {
     const nextModel = modelIdentity(ctx)
     if (name === 'session_start' || (name === 'model_select' && activeModel !== null && activeModel !== nextModel)) reset()
     activeModel = nextModel
+    if(name!=='agent_settled')void boundary.prime?.(ctx)
     reportReplacement(ctx)
     if(_event?.aborted){if(protectionAbort){protectionAbort=false;return};stop();clearRetries();return}
     prepare(ctx); if (state?.ready) void swapIdle(ctx)
@@ -517,7 +530,7 @@ export function registerPiCompaction(pi, options, {
     if(event.streamingBehavior)return
     const selectedEpoch = epoch
     const pending = estimatePiRequest({ text: event.text, images: event.images })
-    const unsafeInput = () => { const c = capacity(ctx); return danger(ctx) || (c && c.observed + pending >= c.inputLimit) }
+    const unsafeInput = (c=capacity(ctx)) => overBudget(ctx,c) || (c && c.observed + pending >= c.inputLimit)
     let preserved = false
     const preserve = () => { if (!preserved) { pi.appendEntry?.('superlcm-deferred-input', { text: event.text, images: event.images, reason: 'context-capacity' }); preserved = true } }
     const defer = () => {
@@ -526,11 +539,11 @@ export function registerPiCompaction(pi, options, {
       return { action: 'handled' }
     }
     try {
-    if (retryAfter === Infinity && !blockedPayload && unsafeInput()) clearRetries()
-    prepare(ctx)
-    if (takeoverEnabled(ctx) && unsafeInput()) {
+    const c=capacity(ctx)
+    if (retryAfter === Infinity && !blockedPayload && unsafeInput(c)) clearRetries()
+    prepare(ctx,false,c)
+    if (takeoverEnabled(ctx) && unsafeInput(c)) {
       preserve() // Preserve the input before any cancellable capacity wait.
-      const c = capacity(ctx)
       if (c && pending + c.fixed >= c.inputLimit) return defer()
       let result
       try { result = await guardedReady(ctx, entries(ctx), pending) } catch (error) { notice(ctx, error.message) }
@@ -545,7 +558,7 @@ export function registerPiCompaction(pi, options, {
       }
       return
     }
-    if (takeoverEnabled(ctx) && state?.ready && (reached(ctx, policy().ratio) || danger(ctx))) {
+    if (takeoverEnabled(ctx) && state?.ready && (reached(ctx, policy().ratio,c) || overBudget(ctx,c))) {
       preserve(); const swapped = await swapIdle(ctx)
       if (epoch !== selectedEpoch) return { action: 'handled' }
       if (!swapped) return defer()
@@ -572,13 +585,14 @@ export function registerPiCompaction(pi, options, {
       }
       const enabled=takeoverEnabled(ctx),c=capacity(ctx),safety=piWindowSafety(ctx.model,p.ratio)
       if(enabled)piOutputReserve(payload,ctx.model) // Reject invalid settings before purchasing background work.
-      const input=Math.max(c?.observed||0,wireInput(ctx,payload,c,messages)),hardInput=ctx.model.contextWindow-safety-1024
-      let finalMessages=messages
+      const estimateWire=()=>Math.max(c?.observed||0,wireInput(ctx,payload,c,messages))
+      let input=estimateWire(),finalHistory=messages
+      const hardInput=ctx.model.contextWindow-safety-1024
       if(enabled&&!p.summaryModel&&fixedRequestTokens(payload)>=hardInput)throw Object.assign(Error('Pi 固定请求内容超出窗口'),{pauseReason:'fixed-overhead'})
       const pressure=enabled&&input>=hardInput
-      prepare(ctx,pressure||captureRecovery)
+      prepare(ctx,pressure||captureRecovery,c)
       captureRecovery=false
-      if(enabled&&(pressure||reached(ctx,p.ratio))){
+      if(enabled&&(pressure||reached(ctx,p.ratio,c))){
         const compaction=pressure?await guardedReady(ctx,entries(ctx),0,true):await ready(ctx)
         if(epoch!==selectedEpoch)throw Error('Pi 会话在请求准备期间已切换')
         signal?.throwIfAborted()
@@ -586,7 +600,6 @@ export function registerPiCompaction(pi, options, {
           const snapshot=state.snapshot
           const source=snapshot.sourceMessages?snapshot:{...snapshot,sourceMessages:piDialogueMessages(entries(ctx).slice(0,entries(ctx).findIndex(e=>e.sourceEntry.id===snapshot.firstKeptEntryId)))}
           const compacted=await piCompactedContext(source,compaction,messages,{converted:true,blockImages:!!settings().images?.blockImages})
-          finalMessages=compacted
           const converted=await capturePiContext(ctx,compacted,settings().thinkingLevel,signal,{blockImages:!!settings().images?.blockImages})
           const field=value=>['messages','input','contents'].find(key=>Array.isArray(value?.[key]))||(Array.isArray(value?.context?.messages)?'context.messages':null)
           const name=field(raw)
@@ -595,12 +608,15 @@ export function registerPiCompaction(pi, options, {
           payload=await transformPayload(rebuilt)
           if(epoch!==selectedEpoch)throw Error('Pi 会话在请求替换期间已切换')
           signal?.throwIfAborted()
+          finalHistory=compacted
           pendingContextCompaction={snapshot,compaction}
         }else if(pressure)throw Error('Pi 摘要尚不可用，本次请求未发送，原文保留')
+        else input=estimateWire()
       }
       if(enabled){
+        // Reuse the estimate only on the synchronous, unchanged foreground path.
+        const inputTokens=pendingContextCompaction?estimatePiRequest(payload,{history:finalHistory,model:ctx.model}):input
         const requested=piOutputReserve(payload,ctx.model)
-        const inputTokens=pendingContextCompaction?estimatePiRequest(payload,{history:finalMessages,model:ctx.model}):Math.max(c?.observed||0,wireInput(ctx,payload,c,finalMessages))
         const available=ctx.model.contextWindow-inputTokens-safety-1
         if(available<Math.min(1024,requested))throw Error('Pi 最终请求超出窗口，原文保留')
         payload=limitPiOutput(payload,ctx.model,Math.min(piCompletionBudget(ctx.model,p.ratio,requested),available))
