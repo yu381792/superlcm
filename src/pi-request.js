@@ -1,6 +1,16 @@
 import { isDeepStrictEqual } from 'node:util'
 import { estimateSummaryTokens } from './summary-tokens.js'
 
+// Retry only an observed socket interruption, never auth, quota, a context
+// rejection, or an upstream instruction that explicitly refuses replay.
+export function piCodexSocketInterrupted(result) {
+  if(result?.stopReason!=='error')return false
+  const message=String(result.errorMessage||'')
+  if(/upstream_reset_replay_refused|rate.limit|quota|usage.limit|\b(?:401|403|429)\b|auth|token.*expired/i.test(message))return false
+  return /websocket (?:error|closed|idle timeout|stream closed)/i.test(message)&&result.diagnostics?.some(d=>
+    d?.type==='provider_transport_failure'&&d.details?.phase==='after_message_stream_start'&&!d.details?.fallbackTransport)===true
+}
+
 // Google places the live request signal inside its payload. structuredClone
 // turns it into {}, which is not an AbortSignal and cannot be sent back to SDKs.
 export function clonePiPayload(payload) {
@@ -12,6 +22,18 @@ export function clonePiPayload(payload) {
 // OpenAI Responses reasoning ciphertext is an encoding of model output, not
 // ordinary prompt text. Use a *matching* earlier response's measured reasoning/output
 // usage as a conservative allowance; never discount unverified or changed ciphertext.
+const parsedThinkingCache = new WeakMap()
+const nonThinkingTokensCache = new WeakMap()
+function parseThinkingItem(block) {
+  if (block?.type !== 'thinking' || typeof block.thinkingSignature !== 'string') return null
+  const hit = parsedThinkingCache.get(block)
+  if (hit && hit.sig === block.thinkingSignature) return hit.item
+  let item = null
+  try { item = JSON.parse(block.thinkingSignature) } catch { item = null }
+  parsedThinkingCache.set(block, { sig: block.thinkingSignature, item })
+  return item
+}
+
 function reasoningReceipts(history,model) {
   if(!Array.isArray(history)||!model?.provider||!model?.id||(model.api&&!['openai-responses','openai-completions','openai-codex-responses'].includes(model.api)))return null
   const expectedApi=model.api==='openai-codex-responses'?model.api:'openai-responses'
@@ -23,12 +45,18 @@ function reasoningReceipts(history,model) {
        !Number.isSafeInteger(u?.output)||u.output<=0||!Number.isSafeInteger(u?.reasoning)||u.reasoning<0||u.reasoning>u.output||
        !['input','cacheRead','cacheWrite'].every(k=>Number.isSafeInteger(u?.[k]??0)&&(u?.[k]??0)>=0)||
        (u.input||0)+(u.cacheRead||0)+(u.cacheWrite||0)<=0)continue
-    const nonThinking=message.content.filter(b=>b?.type!=='thinking')
-    const nonThinkingTokens=nonThinking.length?estimateSummaryTokens(JSON.stringify(nonThinking)):0
+    let nonThinkingTokens
+    const cachedNt = nonThinkingTokensCache.get(message)
+    if (cachedNt && cachedNt.content === message.content && cachedNt.len === message.content.length) {
+      nonThinkingTokens = cachedNt.tokens
+    } else {
+      const nonThinking=message.content.filter(b=>b?.type!=='thinking')
+      nonThinkingTokens=nonThinking.length?estimateSummaryTokens(JSON.stringify(nonThinking)):0
+      nonThinkingTokensCache.set(message, { content: message.content, len: message.content.length, tokens: nonThinkingTokens })
+    }
     const group={tokens:Math.max(u.reasoning,u.output-nonThinkingTokens)}
     for(const block of message.content){
-      if(block?.type!=='thinking'||typeof block.thinkingSignature!=='string')continue
-      let item;try{item=JSON.parse(block.thinkingSignature)}catch{continue}
+      const item = parseThinkingItem(block)
       if(item?.type!=='reasoning'||typeof item.id!=='string'||!item.id||typeof item.encrypted_content!=='string'||!item.encrypted_content)continue
       const spec={item,group,block};blocks.set(block,spec)
       ids.set(item.id,ids.has(item.id)?null:spec) // Ambiguous IDs never receive a discount.
@@ -62,11 +90,9 @@ export function estimatePiRequest(value,{history,model}={}) {
       const content=base.content.map(block=>{
         let spec=index.blocks.get(block)
         if(!spec&&block?.type==='thinking'&&typeof block.thinkingSignature==='string'){
-          try{
-            const parsed=JSON.parse(block.thinkingSignature)
-            const candidate=parsed?.type==='reasoning'?index.ids.get(parsed.id):null
-            if(candidate&&isDeepStrictEqual(parsed,candidate.item))spec=candidate
-          }catch{}
+          const parsed=parseThinkingItem(block)
+          const candidate=parsed?.type==='reasoning'?index.ids.get(parsed.id):null
+          if(candidate&&(parsed===candidate.item||isDeepStrictEqual(parsed,candidate.item)))spec=candidate
         }
         return matched(spec)?{...block,thinking:'',thinkingSignature:JSON.stringify({...spec.item,encrypted_content:'',summary:[]})}:block
       })
@@ -107,6 +133,26 @@ function validReceiptMessage(message,model) {
   const paidInput=parts[0]+parts[2]+parts[3]
   const total=Math.max(Number.isSafeInteger(u.totalTokens)?u.totalTokens:0,paidInput+parts[1])
   return {paidInput,output:parts[1],total}
+}
+
+// A recent real burst can justify starting the same draft one request early.
+// Never infer growth across a context edit, compaction, or model change.
+export function recentPiInputGrowth(entries,model) {
+  let latest
+  for(let i=entries.length-1;i>=0;i--){
+    if(['compaction','context_edit','model_change'].includes(entries[i].sourceEntry?.type))break
+    const messages=entries[i].messages||[]
+    for(let j=messages.length-1;j>=0;j--){
+      const m=messages[j]
+      if(m?.role!=='assistant'||['aborted','error'].includes(m.stopReason))continue
+      if(m.provider!==model.provider||m.model!==model.id||m.api!==model.api)return 0
+      const receipt=validReceiptMessage(m,model)
+      if(!receipt)continue
+      if(latest!==undefined)return Math.max(0,latest-receipt.paidInput)
+      latest=receipt.paidInput
+    }
+  }
+  return 0
 }
 
 function invalidatedAfterAnchor(entries,anchor,branch) {
@@ -189,7 +235,7 @@ export function estimatePiWireWithReceipt(payload,previous,entries,observed,mode
   let end=source.length
   while(end>0&&isPiEffortUpdate(source[end-1]))end--
   const before=source.slice(0,end)
-  if(!before.length||before.length>after.length||before.some((item,i)=>!isDeepStrictEqual(item,after[i])))return null
+  if(!before.length||before.length>after.length||before.some((item,i)=>item!==after[i]&&!isDeepStrictEqual(item,after[i])))return null
   const fixed=value=>name==='context.messages'?{...value,context:{...value.context,messages:undefined}}:{...value,[name]:undefined}
   const oldFixed=fixed(previous.payload),newFixed=fixed(payload),changed={}
   for(const key of Object.keys(newFixed))if(!isDeepStrictEqual(oldFixed[key],newFixed[key]))changed[key]=newFixed[key]

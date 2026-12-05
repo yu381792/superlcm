@@ -1,7 +1,7 @@
 import './env.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtempSync,mkdirSync,readFileSync,realpathSync,existsSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,realpathSync,existsSync} from 'node:fs'
 import {dirname,join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {pathToFileURL} from 'node:url'
@@ -9,7 +9,7 @@ import {findCli} from '../src/runtime.js'
 import {ClaudeStore} from '../src/store.js'
 import {makePiSnapshot} from '../src/pi-snapshot.js'
 import {piCompactedContext,summarizePiFork} from '../src/pi-fork.js'
-import {stagePi,preparePi,savePiPolicy,readPiPolicy} from '../src/pi-compaction.js'
+import {stagePi,preparePi,readPreparedPi,savePiPolicy,readPiPolicy} from '../src/pi-compaction.js'
 import {forkTreePlan,parseForkTree} from '../src/fork-summary.js'
 let root=dirname(realpathSync(findCli('pi')))
 while(!existsSync(join(root,'package.json'))){const parent=dirname(root);if(parent===root)throw Error('Pi SDK package not found');root=parent}
@@ -41,12 +41,36 @@ function fixture(t,{stableSummaries=false}={}){
   const messages=raw?projection:sdk.convertToLlm(projection),capture={model,messages,payload:{model:'scripted',messages:sdk.convertToLlm(messages),max_tokens:50000}}
   let staged
   const forkSummary=await summarizePiFork(ctx,snapshot,capture,{stage:async()=>staged=stagePi(store,snapshot,{env})})
-  const input={...snapshot,forkSummary,forkRevision:staged.revision}
+  const input={...snapshot,forkSummary,forkRevision:staged.revision,draftPublication:staged.draftPublication}
   const prepared=prepare?await preparePi(store,input,{env}):null
   return {snapshot,forkSummary,prepared,before,input}
  }
  return {store,manager,ctx,env,plans,append,generate}
 }
+
+test('bulk Pi verification uses an exact fallback and refuses corrupt originals before takeover',async t=>{
+ const f=fixture(t);f.append(1)
+ const {snapshot}=await f.generate(),session='pi-'+snapshot.session_id,source=snapshot.session_file,archive=f.store.archivePath(session)
+ const exact=[...f.store.exactEvents(session)],ordinal=exact.find(r=>JSON.parse(r.raw).type==='message').ordinal
+ assert.deepEqual(exact.map(r=>r.raw),f.store.eventRows(session).map(r=>f.store.exact(session,r.ordinal)))
+ const corrupt=(path)=>{const bytes=readFileSync(path),at=bytes.indexOf('Inspect original evidence');assert.ok(at>0);bytes[at]=88;writeFileSync(path,bytes)}
+ corrupt(archive)
+ assert.deepEqual([...f.store.exactEvents(session,new Set([ordinal]))],[exact[ordinal]])
+ corrupt(source)
+ assert.throws(()=>[...f.store.exactEvents(session)],/exact expansion refused/)
+ assert.throws(()=>stagePi(f.store,snapshot,{env:f.env}),/exact expansion refused/)
+})
+
+test('a main-fork worker keeps its publication order across staging, inference and delayed save',async t=>{
+ const f=fixture(t),second=new ClaudeStore(f.store.dir);t.after(()=>second.close());f.append(1)
+ const {input:late}=await f.generate({prepare:false})
+ const next={...late,draftKey:'8'.repeat(64)}
+ next.draftPublication=stagePi(second,next,{env:f.env}).draftPublication
+ const current=await preparePi(second,next,{env:f.env})
+ await assert.rejects(preparePi(f.store,late,{env:f.env}),{code:'SUPERLCM_PI_DRAFT_SUPERSEDED'})
+ assert.deepEqual(readPreparedPi(f.store,next,{env:f.env}),current)
+ assert.equal(readPreparedPi(f.store,late,{env:f.env}),null)
+})
 
 test('Pi reuses immutable blocks and merges across 24 native compactions without an overview tower',async t=>{
  const f=fixture(t),known=new Map();let merges=0,maxLevel=0,priorOverview

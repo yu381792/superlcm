@@ -43,6 +43,12 @@ export async function call(store,name,args = {}) {
 }
 const modernVersion = '2026-07-28'
 const legacyVersions = ['2025-11-25','2025-06-18','2025-03-26','2024-11-05']
+let piModulesPromise = null
+const loadPiModules = () => (piModulesPromise ??= Promise.all([
+  import('./pi.js'),
+  import('./pi-compaction.js'),
+  import('./summary-scheduler.js'),
+]).then(([pi, compaction, scheduler]) => ({ ...pi, ...compaction, ...scheduler })))
 export function startServer(store = new ClaudeStore(), input = process.stdin, output = process.stdout) {
   let connectionId=null,heartbeat=null
   const observe=client=>{if(process.env.SUPERLCM_DIAGNOSTIC!=='1'&&!/self[-_ ]?test|probe|diagnostic/i.test(client||''))store.markClient(client||'anonymous','mcp-self-reported');if(connectionId)closeConnection(store,connectionId);connectionId=openConnection(store,client,{diagnostic:process.env.SUPERLCM_DIAGNOSTIC==='1'});if(heartbeat)clearInterval(heartbeat);heartbeat=setInterval(()=>{try{touchConnection(store,connectionId)}catch{}},15000);heartbeat.unref()}
@@ -50,7 +56,8 @@ export function startServer(store = new ClaudeStore(), input = process.stdin, ou
   process.once('exit',finish)
   const send = value => output.write(JSON.stringify(value)+'\n')
   const rl=createInterface({input,crlfDelay:Infinity})
-  rl.on('line', async line => {
+  let serial = Promise.resolve()
+  const handleLine = async line => {
     let msg
     try { msg=JSON.parse(line) } catch { send({jsonrpc:'2.0',id:null,error:{code:-32700,message:'Parse error'}});return }
     if (!Object.hasOwn(msg,'id')) return
@@ -74,6 +81,33 @@ export function startServer(store = new ClaudeStore(), input = process.stdin, ou
           } catch(error) {recordToolCall(store,connectionId,msg.params?.name,false);result={content:[{type:'text',text:error.message}],isError:true} }
           break
         }
+        case 'superlcm/piHook': {
+          const p = msg.params || {}
+          if (process.env.SUPERLCM_CLI_WORKER !== '1' && store.integrationEnabled('pi')) {
+            const { capturePi, scheduleSummary } = await loadPiModules()
+            const captured = capturePi(store, p, { automatic: true })
+            if (!captured.skipped && store.source(captured.session)) {
+              store.markClient('pi', 'hook')
+              const { mode, model } = store.effectiveSetting(captured.session)
+              if (['off', 'cli', 'api', 'main-fork'].includes(mode)) store.setSummaryMode(captured.session, mode)
+              if (p.hook_event_name === 'session_compact') store.markCompaction(captured.session)
+              if (['agent_settled', 'session_compact', 'session_shutdown'].includes(p.hook_event_name)) {
+                scheduleSummary(store, captured.session, mode, model)
+              }
+            }
+          }
+          result = { ok: true }
+          break
+        }
+        case 'superlcm/piCompact': {
+          const { command, input: payload } = msg.params || {}
+          const { stagePi, preparePi, readPreparedPi } = await loadPiModules()
+          if (command === 'pi-stage') result = { prepared: stagePi(store, payload) }
+          else if (command === 'pi-prepare') result = { prepared: await preparePi(store, payload) }
+          else if (command === 'pi-ready') result = { prepared: readPreparedPi(store, payload) }
+          else throw Object.assign(new Error('Unsupported piCompact command'), { code: -32602 })
+          break
+        }
         default: throw Object.assign(new Error('Method not found'),{code:-32601})
       }
       if (modern && ['tools/list','tools/call'].includes(msg.method)) result.resultType='complete'
@@ -84,8 +118,13 @@ export function startServer(store = new ClaudeStore(), input = process.stdin, ou
         result.cacheScope='private'
       }
       send({jsonrpc:'2.0',id:msg.id,result})
-    } catch(error) { send({jsonrpc:'2.0',id:msg.id,error:{code:error.code||-32603,message:error.message}}) }
-  })
-  rl.on('close',()=>{finish();process.off('exit',finish);store.close()})
+    } catch(error) {
+      const code = Number.isInteger(error.code) ? error.code : -32603
+      const data = typeof error.code === 'string' ? { code: error.code } : undefined
+      send({jsonrpc:'2.0',id:msg.id,error:{code,message:error.message,...(data?{data}:{})}})
+    }
+  }
+  rl.on('line', line => { serial = serial.then(() => handleLine(line), () => handleLine(line)) })
+  rl.on('close',()=>{serial.finally(()=>{finish();process.off('exit',finish);store.close()})})
   return rl
 }

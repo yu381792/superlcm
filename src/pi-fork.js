@@ -10,7 +10,7 @@ import { continuationBudgets } from './continuation-summary.js'
 import { dialogueMessage, serializePiMessages } from './pi-snapshot.js'
 import { summaryAttempt } from './summary-attempt.js'
 import { piAuxiliaryRequest } from './pi-provider-boundary.js'
-import { estimatePiRequest, piOutputReserve,limitPiOutput,isPiEffortUpdate,clonePiPayload } from './pi-request.js'
+import { estimatePiRequest, piOutputReserve,limitPiOutput,isPiEffortUpdate,clonePiPayload,piCodexSocketInterrupted } from './pi-request.js'
 let converter
 async function convert(messages,{blockImages=false}={}) {
   if (!converter) {
@@ -157,17 +157,25 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
   const withMessages=(value,field,messages)=>field==='context.messages'?{...value,context:{...value.context,messages}}:{...value,[field]:messages}
   const field = requestField(capture.payload)
   if (!field) throw Object.assign(Error('当前 Pi 供应商没有可原样分支的请求数组'),{code:'SUPERLCM_PI_UNSUPPORTED_REQUEST'})
-  let sent = false, wirePrefix, wireSettings, unsupported, invalidated, capacityError
+  let sent = false, startedTool=false, finalizedWire, wirePrefix, wireSettings, unsupported, invalidated, capacityError
   // summarizePiFork owns one idle deadline for staging, payload conversion and
   // stream consumption; nested timers used to obscure which attempt expired.
-  let result
-  try {
-    const stream=ctx.modelRegistry.streamSimple(model, { messages: [...branchMessages, { role: 'user', content: directive, timestamp: Date.now() }] }, {
-    sessionId: snapshot.session_id, reasoning: normalizePiReasoning(capture.reasoning), signal,
+  const branch={messages:[...branchMessages,{role:'user',content:directive,timestamp:Date.now()}]}
+  const run=async transport=>{
+    sent=false
+    const stream=ctx.modelRegistry.streamSimple(model, branch, {
+    // Codex keys its socket continuation by sessionId, but its prompt cache
+    // key is on the replayed payload. Isolate the socket, not the cache key.
+    sessionId: model.api==='openai-codex-responses'?`${snapshot.session_id}:superlcm-summary`:snapshot.session_id,
+    reasoning: normalizePiReasoning(capture.reasoning), signal, ...(transport?{transport}:{}),
     ...(!override&&capture.requestHeaders?{headers:capture.requestHeaders}:{}),
+    ...(model.api==='openai-codex-responses'?{onProviderStreamEvent(event){
+      if(event?.type==='response.output_item.added'&&!['message','reasoning'].includes(event.item?.type)||/^response\.[^.]+_call\./.test(event?.type||''))startedTool=true
+    }}:{}),
     onPayload(payload) {
       signal?.throwIfAborted()
       if(isCurrent&&!isCurrent()){invalidated=stale();throw invalidated}
+      if(transport==='sse'&&finalizedWire){sent=true;return clonePiPayload(finalizedWire)}
       const targetField=override?requestField(payload):field
       const generated=requestMessages(payload,targetField),original=requestMessages(capture.payload,field)
       const instructionAt=Array.isArray(generated)?generated.findLastIndex(item=>item?.role==='user'):-1
@@ -221,6 +229,7 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
       wirePrefix=requestMessages(replay,targetField).slice(0,override?generatedPrefix.length:nativePrefix.length)
       wireSettings=targetField==='context.messages'?withMessages(replay,targetField,undefined):Object.fromEntries(Object.entries(replay).filter(([key])=>key!==targetField))
       if (input >= finalLimit) {capacityError=Object.assign(Error('Pi 后台分支最终请求没有足够输入空间，原文保留'),{code:'SUPERLCM_PI_PREFIX_CAPACITY'});throw capacityError}
+      if(model.api==='openai-codex-responses')finalizedWire=clonePiPayload(replay)
       return replay
       }
       // Apply the same complete extension chain to every branch byte, including
@@ -232,7 +241,19 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
       signal?.throwIfAborted()
       if(['text_delta','thinking_delta'].includes(event.type)&&typeof event.delta==='string'&&event.delta.trim())progress?.()
     }
-    result=await stream.result()
+    return stream.result()
+  }
+  let result
+  try {
+    result=await run()
+    signal?.throwIfAborted()
+    if(sent&&finalizedWire&&!startedTool&&!invalidated&&!capacityError&&!unsupported&&model.api==='openai-codex-responses'&&piCodexSocketInterrupted(result)&&!result.content?.some(b=>b?.type==='toolCall')){
+      if(isCurrent&&!isCurrent())throw stale()
+      // No tools are run by a summary branch. Discard the partial summary and
+      // try the exact validated branch once over HTTP before long backoff.
+      progress?.()
+      result=await run('sse')
+    }
   }catch(error){if(invalidated)throw invalidated;if(capacityError)throw capacityError;if(unsupported)throw unsupported;throw error}
   signal?.throwIfAborted()
   if(invalidated)throw invalidated

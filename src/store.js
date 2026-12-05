@@ -111,7 +111,7 @@ export class ClaudeStore {
     privateFile(join(this.dir,'lcm.sqlite'))
     for(const suffix of ['-wal','-shm'])if(existsSync(join(this.dir,'lcm.sqlite'+suffix)))privateFile(join(this.dir,'lcm.sqlite'+suffix))
     this.db = new DatabaseSync(join(this.dir, 'lcm.sqlite'))
-    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;')
+    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;')
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sources(session TEXT PRIMARY KEY, path TEXT NOT NULL, kind TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok');
       CREATE TABLE IF NOT EXISTS events(session TEXT NOT NULL, ordinal INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, digest TEXT NOT NULL, preview TEXT NOT NULL, PRIMARY KEY(session, ordinal));
@@ -645,16 +645,45 @@ export class ClaudeStore {
   }
   searchOriginals(query,{scope='',args=[],cap=20,cursor}={}) {
     if(cursor!==undefined&&(!Number.isSafeInteger(cursor)||cursor<=0))throw Error('Invalid original search cursor')
-    const rows=this.db.prepare(`SELECT x.rowid AS search_id,x.session,x.ordinal FROM events x WHERE 1=1${scope}${cursor?' AND x.rowid<?':''} ORDER BY x.rowid DESC LIMIT 2001`).all(...args,...(cursor?[cursor]:[]))
+    const rows=this.db.prepare(`SELECT x.rowid AS search_id,x.session,x.ordinal,x.start,x.end,x.digest FROM events x WHERE 1=1${scope}${cursor?' AND x.rowid<?':''} ORDER BY x.rowid DESC LIMIT 2001`).all(...args,...(cursor?[cursor]:[]))
     const needle=query.trim().toLowerCase(),events=[],errors=[];let bytes=0,visited=0,next=null
-    for(const row of rows){
-      if(visited>=2000||bytes>=64*1024*1024||events.length>=cap){next=row.search_id+1;break}
-      visited++
-      try{
-        const raw=this.exact(row.session,row.ordinal);bytes+=Buffer.byteLength(raw)
-        const text=summarySource(raw,this.source(row.session).kind)+'\n'+raw,index=text.toLowerCase().indexOf(needle)
-        if(index>=0)events.push({session:row.session,ordinal:row.ordinal,snippet:text.slice(Math.max(0,index-120),index+240),conversation:this.metadata(row.session)})
-      }catch(error){errors.push({session:row.session,ordinal:row.ordinal,error:String(error.message).slice(0,150)})}
+    const sessionCache=new Map()
+    const getSession=session=>{
+      let entry=sessionCache.get(session)
+      if(entry!==undefined)return entry
+      const src=this.source(session)
+      if(!src){entry={error:'Unknown source event'};sessionCache.set(session,entry);return entry}
+      const copies=this.#originals(session)
+      if(!copies.length){entry={error:'Original transcript is missing and no archived copy exists'};sessionCache.set(session,entry);return entry}
+      entry={src,files:copies.map(path=>({path})),meta:null}
+      sessionCache.set(session,entry)
+      return entry
+    }
+    try{
+      for(const row of rows){
+        if(visited>=2000||bytes>=64*1024*1024||events.length>=cap){next=row.search_id+1;break}
+        visited++
+        try{
+          const s=getSession(row.session)
+          if(s.error)throw new Error(s.error)
+          let actual=null
+          for(const file of s.files){
+            if(file.fd===undefined){file.fd=openSync(file.path,'r');file.size=fstatSync(file.fd).size}
+            actual=this.#readRange(file.fd,row.start,row.end,file.size)
+            if(actual?.digest===row.digest)break
+            actual=null
+          }
+          if(!actual)throw new Error('Raw transcript changed: exact expansion refused')
+          const raw=actual.raw.toString('utf8');bytes+=actual.raw.length
+          const text=summarySource(raw,s.src.kind)+'\n'+raw,index=text.toLowerCase().indexOf(needle)
+          if(index>=0){
+            if(!s.meta)s.meta=this.metadata(row.session)
+            events.push({session:row.session,ordinal:row.ordinal,snippet:text.slice(Math.max(0,index-120),index+240),conversation:s.meta})
+          }
+        }catch(error){errors.push({session:row.session,ordinal:row.ordinal,error:String(error.message).slice(0,150)})}
+      }
+    }finally{
+      for(const s of sessionCache.values())for(const f of s.files||[])if(f.fd!==undefined)try{closeSync(f.fd)}catch{}
     }
     return {events,search_complete:next===null&&!errors.length,next_cursor:next,...(errors.length?{search_errors:errors}:{}),searched_records:visited}
   }
@@ -861,7 +890,7 @@ export class ClaudeStore {
       for (const id of deliveries) { this.db.prepare('DELETE FROM delivery_packets WHERE id=?').run(id); this.db.prepare('DELETE FROM deliveries WHERE id=?').run(id) }
       const exists=table=>!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)
       if(exists('fork_summary_plans'))this.db.prepare('DELETE FROM fork_summary_plans WHERE run_id IN (SELECT id FROM summary_runs WHERE session=?)').run(session)
-      for(const table of ['pi_compaction_chunks','pi_prepared_compactions','pi_rejected_chunks','fork_parent_variants','fork_summary_receipts',
+      for(const table of ['pi_compaction_chunks','pi_prepared_compactions','pi_draft_publication','pi_rejected_chunks','fork_parent_variants','fork_summary_receipts',
         'claude_host_drafts','claude_compaction_rescues','host_summary_claims','summary_runs','summary_errors','compaction_diagnostics','compaction_history','takeover_runs',
         'dsh_mirrors','dsh_event_digests','dsh_activity','dsh_legacy_sources','dsh_node_sources','dsh_shared_nodes','dsh_record_kinds','dsh_record_revisions','dsh_revision_scan'])
         if(exists(table))this.db.prepare(`DELETE FROM ${table} WHERE session=?`).run(session)
@@ -1040,6 +1069,44 @@ export class ClaudeStore {
       } finally { closeSync(fd) }
     }
     throw new Error('Raw transcript changed: exact expansion refused')
+  }
+  // Bulk readers reuse open descriptors and one index query. Each record still
+  // needs its own digest match, including when it falls back to the archive.
+  *exactEvents(session,ordinals) {
+    if(!this.source(session))throw new Error('Unknown source event')
+    const files=this.#originals(session).map(path=>({path}))
+    if(!files.length)throw new Error('Original transcript is missing and no archived copy exists')
+    const CHUNK=4*1024*1024
+    const readBuffered=(file,start,end)=>{
+      if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start||end>file.size||end-start>maxRecord)return null
+      const len=end-start
+      if(len>CHUNK)return this.#readRange(file.fd,start,end,file.size)
+      if(!file.buf||start<file.bufStart||end>file.bufEnd){
+        const toRead=Math.min(CHUNK,file.size-start)
+        if(!file.buf||file.buf.length<toRead)file.buf=Buffer.allocUnsafe(Math.max(toRead,Math.min(CHUNK,file.size)))
+        let got=0
+        while(got<toRead){const n=readSync(file.fd,file.buf,got,toRead-got,start+got);if(!n)break;got+=n}
+        file.bufStart=start;file.bufEnd=start+got
+        if(end>file.bufEnd)return null
+      }
+      const raw=file.buf.subarray(start-file.bufStart,end-file.bufStart)
+      return {raw,digest:hash(raw)}
+    }
+    try{
+      const rows=this.db.prepare('SELECT ordinal,start,end,digest FROM events WHERE session=? ORDER BY ordinal')
+      for(const row of rows.iterate(session)){
+        if(ordinals&&!ordinals.has(row.ordinal))continue
+        let actual
+        for(const file of files){
+          if(file.fd===undefined){file.fd=openSync(file.path,'r');file.size=fstatSync(file.fd).size}
+          actual=readBuffered(file,row.start,row.end)
+          if(actual?.digest===row.digest)break
+          actual=null
+        }
+        if(!actual)throw new Error('Raw transcript changed: exact expansion refused')
+        yield {ordinal:row.ordinal,digest:row.digest,raw:actual.raw.toString('utf8')}
+      }
+    }finally{for(const {fd} of files)if(fd!==undefined)closeSync(fd)}
   }
   readEvent(session, ordinal, charOffset = 0, maxChars = 12000) {
     if (!Number.isSafeInteger(ordinal) || ordinal < 0) throw new Error('Invalid event ordinal')
