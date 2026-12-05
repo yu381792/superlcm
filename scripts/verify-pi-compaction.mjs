@@ -40,7 +40,7 @@ const malformed = process.argv.includes('--malformed-summary'), missing = proces
 const badSummary = malformed || missing || truncated, nativeFault = nativePayload
 assert.ok(!live || !(slow || fail || cold || huge || largeInput || nativeFault || badSummary), 'fault injection uses only the local endpoint')
 assert.ok(!overGoal||!live,'over-goal fixture uses only the local endpoint')
-assert.ok(!longContinuation||mainFork&&fullWindow&&!live&&!overGoal,'20K continuation fixture requires the 500K local native loop')
+assert.ok(!longContinuation||mainFork&&fullWindow&&!live&&!overGoal&&!foregroundDuringSummary,'20K continuation fixture requires the 500K local native loop without the separate foreground-pressure fixture')
 assert.ok(!(nativeFault || nativeOutput || badSummary) || mainFork, 'native fork faults require --main-fork')
 assert.ok(!passive || mainFork && !live && !slow && !fail && !nativeFault && !badSummary, 'passive fixture uses the local native branch')
 const agentDir = join(dir, 'agent'), cwd = join(dir, 'work'), sessions = join(agentDir, 'sessions')
