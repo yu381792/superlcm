@@ -47,7 +47,7 @@ export function piCompactRequest({ node, script, home, command = 'pi-prepare' },
 }
 
 export function registerPiCompaction(pi, options, {
-  request = piCompactRequest, policy = () => readPiPolicy(options.home), makeSnapshot = makePiSnapshot, guardTimeoutMs = 180000, foregroundWaitMs = 25000,attemptTimeoutMs=600000,fork=summarizePiFork, createBoundary=piProviderBoundary,
+  request = piCompactRequest, policy = () => readPiPolicy(options.home), makeSnapshot = makePiSnapshot, guardTimeoutMs = 180000, foregroundWaitMs = 180000,attemptTimeoutMs=600000,fork=summarizePiFork, createBoundary=piProviderBoundary,
 } = {}) {
   let state = null, swapping = null, retryAfter = 0, failures = 0, retrySignature = null, capture = null, foregroundCapture = null, epoch = 0, sessionController = new AbortController()
   let activitySignal,activityCleanup,protectionAbort=false,activeModel=null
