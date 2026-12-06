@@ -220,8 +220,10 @@ export function registerPiCompaction(pi, options, {
     // JSON previews/details can substantially exceed the actual wire tokens;
     // reserve them for cold starts, rather than aborting a measured safe turn.
     const hasReceipt=current.some(e=>e.messages.some(m=>m.role==='assistant'&&!['error','aborted'].includes(m.stopReason)&&['input','output','cacheRead','cacheWrite'].some(k=>m.usage?.[k]>0)))
-    const observed=hasReceipt&&Number.isFinite(measured)&&measured>0?Math.max(measured,declared):estimated
-    const result = { inputLimit, guard: Math.min(u.window * Math.max(.9,ratio), inputLimit), fixed, estimated,observed }
+    const hasModelReceipt=current.some(e=>e.messages.some(m=>m.role==='assistant'&&!['error','aborted'].includes(m.stopReason)&&['input','output','cacheRead','cacheWrite'].some(k=>m.usage?.[k]>0)&&(!ctx.model?.provider||!m.provider||m.provider===ctx.model.provider)&&(!ctx.model?.id||!m.model||m.model===ctx.model.id)))
+    const awaitingModelReceipt=hasReceipt&&!hasModelReceipt
+    const observed=hasModelReceipt&&Number.isFinite(measured)&&measured>0?Math.max(measured,declared):estimated
+    const result = { inputLimit, guard: Math.min(u.window * Math.max(.9,ratio), inputLimit), fixed, estimated,observed, awaitingModelReceipt }
     capacityCache = { key: cacheKey, lastRef: lastEntry, firstRef: current[0] || null, value: result }
     return result
   }
@@ -292,6 +294,10 @@ export function registerPiCompaction(pi, options, {
       if(state||Date.now()<retryAfter)return
       const budget=requestBudget??capacity(ctx)
       if(!force){
+        // After a mid-session model switch, wait for the new model's first real
+        // receipt before launching a 70% main-fork pre-preparation; an old
+        // model's encrypted reasoning or host token count may drop sharply.
+        if(p.summaryMode==='main-fork'&&budget?.awaitingModelReceipt&&!overBudget(ctx,budget))return
         const threshold=Math.round((p.ratio-.1)*1e12)/1e12
         if(!reached(ctx,threshold,budget)){
           const window=ctx.model?.contextWindow

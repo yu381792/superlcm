@@ -1753,3 +1753,38 @@ test('Pi accepts a ready 70%-prepared 500K draft at 408K and keeps resized draft
   assert.ok(keptAcrossPause?.summary,'resized draft must stay valid across pause/aborted/deferred-input entries')
  }finally{r.handlers.get('session_shutdown')()}
 })
+
+test('Pi does not inherit previous model receipt on model switch to trigger a premature 70% main-fork',async()=>{
+ let forks=0,prepared=null
+ const r=runtime({tokens:361639,readPolicy:mainForkPolicy,
+  responder:async(opts,snap)=>opts.command==='pi-stage'?{revision:'fixture'}:opts.command==='pi-prepare'?(prepared={draftKey:snap.draftKey,snapshot:snap,compaction:{summary,firstKeptEntryId:snap.firstKeptEntryId}}):prepared,
+  fork:async(_ctx,_snap,_capture,{stage})=>{forks++;await stage();return {blocks:[],tree:[]}}})
+ r.ctx.model={provider:'openai-codex',id:'gpt-6.1-sol',api:'openai-codex-responses',contextWindow:500000,maxTokens:128000}
+ r.rows.splice(0,r.rows.length,
+  {sourceEntry:{id:'u1',type:'message'},messages:[{role:'user',content:'推进 S228 实验与核对账本 '.repeat(3000)}]},
+  {sourceEntry:{id:'a-old',type:'message'},messages:[{role:'assistant',provider:'openai-codex',model:'gpt-6.1-sol',stopReason:'toolUse',usage:{input:489,output:600,cacheRead:358912,cacheWrite:0,totalTokens:361265},content:[{type:'text',text:'旧模型回复 '.repeat(1000)}]}]},
+ )
+ try{
+  // Switch to gpt-6.2-sol while host usage still reports old model's 361,639 tokens.
+  r.ctx.model={provider:'openai-codex',id:'gpt-6.2-sol',api:'openai-codex-responses',contextWindow:500000,maxTokens:128000}
+  r.ctx.tokens=361639
+  r.handlers.get('model_select')({},r.ctx)
+  captureRuntime(r);await tick()
+  assert.equal(forks,0,'model switch must not inherit old model 361K hostTokens to start a premature fork')
+  assert.equal(r.api.getState(),null)
+
+  // First real gpt-6.2-sol turn drops to 273K (54.7%) after old encrypted reasoning is dropped: still no fork.
+  r.rows.push({sourceEntry:{id:'a-new-1',type:'message'},messages:[{role:'assistant',provider:'openai-codex',model:'gpt-6.2-sol',stopReason:'toolUse',usage:{input:272968,output:718,cacheRead:0,cacheWrite:0,totalTokens:273686},content:[{type:'text',text:'新模型首轮回复。'}]}]})
+  r.ctx.tokens=273686
+  r.handlers.get('turn_end')({context:{contextEntries:r.rows}},r.ctx)
+  await tick()
+  assert.equal(forks,0,'real 273K (54.7%) context must not fork early')
+
+  // Once gpt-6.2-sol genuinely crosses 70% (351K), background fork starts on time.
+  r.rows.push({sourceEntry:{id:'a-new-2',type:'message'},messages:[{role:'assistant',provider:'openai-codex',model:'gpt-6.2-sol',stopReason:'toolUse',usage:{input:2985,output:798,cacheRead:347904,cacheWrite:0,totalTokens:351687},content:[{type:'text',text:'到达 70% 阈值。'}]}]})
+  r.ctx.tokens=351687
+  r.handlers.get('turn_end')({context:{contextEntries:r.rows}},r.ctx)
+  await until(()=>r.api.getState()?.ready)
+  assert.equal(forks,1,'background fork starts cleanly once the new model genuinely hits 70%')
+ }finally{r.handlers.get('session_shutdown')()}
+})

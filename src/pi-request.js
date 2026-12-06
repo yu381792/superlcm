@@ -186,16 +186,18 @@ function invalidatedAfterAnchor(entries,anchor,branch) {
 // was removed by a context_edit. Edits to the prefix itself still invalidate it.
 export function measuredPiContextTokens(entries,model,hostTokens,branch) {
   if(!Array.isArray(entries))return Number.isFinite(hostTokens)&&hostTokens>0?hostTokens:null
-  let anchor=-1,message=null,messageIndex=-1,receipt=null
+  let anchor=-1,message=null,messageIndex=-1,receipt=null,hasForeignReceipt=false
   for(let i=entries.length-1;i>=0;i--){
     const msgs=entries[i]?.messages||[]
     for(let j=msgs.length-1;j>=0;j--){
-      const r=validReceiptMessage(msgs[j],model)
-      if(r){anchor=i;message=msgs[j];messageIndex=j;receipt=r;break}
+      const m=msgs[j]
+      const r=validReceiptMessage(m,model)
+      if(r){anchor=i;message=m;messageIndex=j;receipt=r;break}
+      if(!hasForeignReceipt&&validReceiptMessage(m,null))hasForeignReceipt=true
     }
     if(anchor>=0)break
   }
-  if(anchor<0)return Number.isFinite(hostTokens)&&hostTokens>0?hostTokens:null
+  if(anchor<0)return !hasForeignReceipt&&Number.isFinite(hostTokens)&&hostTokens>0?hostTokens:null
   if(invalidatedAfterAnchor(entries,anchor,branch))return null
   const allMessages=entries.flatMap(e=>e?.messages||[])
   const trailing=[
