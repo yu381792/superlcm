@@ -8,6 +8,7 @@ import { abortable, summaryAttempt } from './summary-attempt.js'
 import { estimatePiRequest,estimatePiWireWithReceipt,measuredPiContextTokens,recentPiInputGrowth,fixedPiRequestTokens, piOutputReserve,piWindowSafety,piCompletionBudget,limitPiOutput } from './pi-request.js'
 import { checkedSummary } from './summary-policy.js'
 import { piProviderBoundary, isPiAuxiliaryRequest } from './pi-provider-boundary.js'
+import { readPiForkJob, isLivePiForkJob, waitForDetachedPiFork } from './pi-detached-fork.js'
 export { serializePiMessages } from './pi-snapshot.js'
 export { estimatePiRequest } from './pi-request.js'
 
@@ -288,33 +289,43 @@ export function registerPiCompaction(pi, options, {
       state = current; status(ctx, undefined)
       const work = async (signal,progress) => {
         if (p.summaryMode !== 'main-fork') return request({ ...options, command: 'pi-prepare' }, snapshot, signal)
-        let restored=null
-        if(!current.ignorePrepared)try{
-          restored=await request({ ...options, command: 'pi-ready' }, {session_id:snapshot.session_id,draftKey:snapshot.draftKey,allowEarlier:true}, signal)
-          if(restored&&rejectedPrepared.has(restored.draftKey))restored=null
-          if(restored?.snapshot){
-            // A completed capacity-resized draft may have a different key from
-            // the default selection after restart. Rebuild its exact boundary;
-            // the stored prefix and current model/settings must still agree.
-            const saved=restored.snapshot
-            const aligned=restored.compaction?.firstKeptEntryId===saved.firstKeptEntryId&&snapshotMatches(saved,entries(ctx),signature(ctx))?makeSnapshot(ctx,p,settings(),{keepLimit,firstKeptEntryId:saved.firstKeptEntryId}):null
-            // Keep the actual draft leaf, not today's leaf. The resize note
-            // itself is not new dialogue, but later turns must still be checked.
+        const tryRestore=async(allowEarlier=true)=>{
+          const found=await request({ ...options, command: 'pi-ready' }, {session_id:snapshot.session_id,draftKey:snapshot.draftKey,allowEarlier}, signal)
+          if(!found||rejectedPrepared.has(found.draftKey))return null
+          if(found.snapshot){
+            const saved=found.snapshot
+            const aligned=found.compaction?.firstKeptEntryId===saved.firstKeptEntryId&&snapshotMatches(saved,entries(ctx),signature(ctx))?makeSnapshot(ctx,p,settings(),{keepLimit,firstKeptEntryId:saved.firstKeptEntryId}):null
             const restoredSnapshot=aligned&&{...aligned,leafId:saved.leafId}
-            if(restoredSnapshot?.draftKey===restored.draftKey&&!staleSnapshot(ctx,entries(ctx),restoredSnapshot,estimateSummaryTokens(restored.compaction?.summary||''),true)){
+            if(restoredSnapshot?.draftKey===found.draftKey&&!staleSnapshot(ctx,entries(ctx),restoredSnapshot,estimateSummaryTokens(found.compaction?.summary||''),true)){
               snapshot=restoredSnapshot;current.snapshot=restoredSnapshot;current.forcePrefix=true
-            }else restored=null
+              return found
+            }
+            return null
           }
+          return found
         }
+        let restored=null
+        if(!current.ignorePrepared)try{restored=await tryRestore(true)}
         catch(error){if(signal.aborted||!(error instanceof SyntaxError))throw error;current.ignorePrepared=true}
         if (restored?.compaction){current.restored=true;return restored}
+        // Attach to an already-running detached background fork surviving a prior Pi exit.
+        if(!current.ignorePrepared&&options.home){
+          const liveJob=readPiForkJob(options.home,snapshot.session_id)
+          if(isLivePiForkJob(liveJob)&&liveJob.model===ctx.model?.id&&liveJob.provider===ctx.model?.provider&&entries(ctx).some(e=>e.sourceEntry.id===liveJob.firstKeptEntryId)){
+            try{
+              await waitForDetachedPiFork(options.home,snapshot.session_id,liveJob.jobId,{signal,progress})
+              restored=await tryRestore(true)
+              if(restored?.compaction){current.restored=true;return restored}
+            }catch(error){if(signal.aborted)throw error}
+          }
+        }
         if(!selectedCapture)selectedCapture=capture
         if(!selectedCapture||['id','provider','contextWindow','maxTokens','api','baseUrl'].some(key=>selectedCapture.model?.[key]!==ctx.model?.[key])||normalizePiReasoning(selectedCapture.reasoning)!==normalizePiReasoning(settings().thinkingLevel)||!!selectedCapture.blockImages!==!!settings().images?.blockImages)throw Object.assign(Error('Pi 等待捕获当前模型请求后恢复后台摘要'),{code:'SUPERLCM_PI_CAPTURE_INVALID'})
         // Generation and archive submission are separate phases. A transient
         // save failure retries the same completed output, never the model.
         if(!current.generated){
           let staged
-          const forkSummary=await fork(ctx,snapshot,selectedCapture,{signal,progress,forcePrefix:!!current.forcePrefix,previousFailure:current.lastErrorKind||null,isCurrent:()=>state===current&&valid(ctx),
+          const forkSummary=await fork(ctx,snapshot,selectedCapture,{signal,progress,forcePrefix:!!current.forcePrefix,previousFailure:current.lastErrorKind||null,detachedOptions:options,isCurrent:()=>state===current&&valid(ctx),
             stage:async()=>{
               staged=await request({...options,command:'pi-stage'},snapshot,signal)
               if(state!==current||!valid(ctx))throw Object.assign(Error('Pi 后台分支来源或设置已变化，原文保留'),{code:'SUPERLCM_PI_CAPTURE_INVALID'})
@@ -322,6 +333,11 @@ export function registerPiCompaction(pi, options, {
             }})
           signal.throwIfAborted()
           if(state!==current||!valid(ctx))throw Object.assign(Error('Pi 后台分支已过期'),{code:'SUPERLCM_PI_CAPTURE_INVALID'})
+          if(forkSummary?.detachedPrepared){
+            const saved=await tryRestore(false)
+            if(saved?.compaction){rejectedPrepared.delete(snapshot.draftKey);return saved}
+            throw Error('Pi 独立后台摘要已完成但未在归档库中找到结果，将重试')
+          }
           current.generated={forkSummary,forkRevision:staged.revision,draftPublication:staged.draftPublication}
         }
         let prepared

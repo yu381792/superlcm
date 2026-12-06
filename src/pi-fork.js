@@ -11,6 +11,7 @@ import { dialogueMessage, serializePiMessages } from './pi-snapshot.js'
 import { summaryAttempt } from './summary-attempt.js'
 import { piAuxiliaryRequest } from './pi-provider-boundary.js'
 import { estimatePiRequest, piOutputReserve,limitPiOutput,isPiEffortUpdate,clonePiPayload,piCodexSocketInterrupted } from './pi-request.js'
+import { canUseDetachedCodexFork, spawnDetachedPiFork } from './pi-detached-fork.js'
 let converter
 async function convert(messages,{blockImages=false}={}) {
   if (!converter) {
@@ -107,10 +108,37 @@ async function piForkPlanConverted(snapshot, visible, {checkpoints=[],blockImage
   if(first!==selected.length)throw Error('Pi 选区存在未闭合工具组，保留原文')
   return plan
 }
-export async function summarizePiFork(ctx,snapshot,capture,{signal,stage,timeoutMs=600000,progress,isCurrent,forcePrefix=false,previousFailure=null}={}) {
-  return piAuxiliaryRequest(()=>summaryAttempt((abort,renew)=>runPiFork(ctx,snapshot,capture,{signal:abort,stage,timeoutMs,isCurrent,forcePrefix,previousFailure,progress:()=>{renew();progress?.()}}),signal,timeoutMs))
+export async function summarizePiFork(ctx,snapshot,capture,{signal,stage,timeoutMs=600000,progress,isCurrent,forcePrefix=false,previousFailure=null,detachedOptions=null}={}) {
+  return piAuxiliaryRequest(()=>summaryAttempt((abort,renew)=>runPiFork(ctx,snapshot,capture,{signal:abort,stage,timeoutMs,isCurrent,forcePrefix,previousFailure,detachedOptions,progress:()=>{renew();progress?.()}}),signal,timeoutMs))
 }
-async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, progress, isCurrent,forcePrefix,previousFailure } = {}) {
+export function validatePiForkResult(result, { sent, model, plan, planningOptions, wirePrefix, wireSettings, nativeReserve, safety, snapshot }) {
+  if(!result||typeof result.stopReason!=='string'||!Array.isArray(result.content)||result.content.some(block=>!block||typeof block.type!=='string'))throw Object.assign(Error('Pi 供应商没有返回有效的完成结果，原文保留'),{code:'SUPERLCM_PI_UNSUPPORTED_REQUEST'})
+  if (!sent || result.stopReason !== 'stop' || result.content.some(block => block.type === 'toolCall')) {
+    const message=String(result.errorMessage||result.stopReason||'缺少完成回执')
+    const code=message.includes('upstream_reset_replay_refused')?'SUPERLCM_PI_REPLAY_REFUSED':result.stopReason==='length'?'SUPERLCM_PI_PREFIX_CAPACITY':result.content.some(block=>block.type==='toolCall')?'SUPERLCM_PI_INVALID_SUMMARY':null
+    throw Object.assign(Error('Pi 后台分支未完整结束，原文保留：'+message.slice(0,1000)),code?{code}:{})
+  }
+  const text=result.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
+  const sentLimit=piOutputReserve(wireSettings,model),actual=result.usage?.output
+  const countedInput=['input','cacheRead','cacheWrite'].map(key=>result.usage?.[key]??0)
+  const receiptFits=Number.isSafeInteger(actual)&&actual>0&&actual<=nativeReserve&&countedInput.every(n=>Number.isSafeInteger(n)&&n>=0)&&countedInput.some(n=>n>0)&&countedInput.reduce((a,b)=>a+b,0)+actual+safety<model.contextWindow
+  if(Number.isFinite(actual)&&actual>sentLimit){
+    if(actual>nativeReserve)throw Object.assign(Error('Pi 供应商返回的输出用量超过原始额度，原文保留'),{code:'SUPERLCM_PI_UNSUPPORTED_REQUEST'})
+    if(!receiptFits)throw Object.assign(Error('Pi 后台分支输出回执无法确认窗口安全，需缩小完整前缀。原文保留'),{code:'SUPERLCM_PI_PREFIX_CAPACITY'})
+  }
+  const verified=Number.isSafeInteger(actual)&&actual>0&&(actual<=sentLimit||receiptFits)
+  const treeOptions={...planningOptions,targetTokens:verified?Math.max(sentLimit,estimateSummaryTokens(text)):sentLimit}
+  let tree
+  try{tree=parseForkTree(text,plan,undefined,treeOptions)}
+  catch(error){
+    if(error.message==='后台分支摘要超过总输出预算')throw Object.assign(error,{code:'SUPERLCM_PI_PREFIX_CAPACITY'})
+    throw Object.assign(error,{code:'SUPERLCM_PI_INVALID_SUMMARY'})
+  }
+  const blocks=tree.filter(n=>n.level===0)
+  return { blocks, tree, treeOptions, model: model.id, provider: model.provider, usage: result.usage,
+    sourceDigest: forkHash(snapshot.source), prefixHash: forkHash(wirePrefix), requestSettingsHash: forkHash(wireSettings) }
+}
+async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, progress, isCurrent,forcePrefix,previousFailure,detachedOptions } = {}) {
   if (!capture?.payload || capture.model.provider !== ctx.model?.provider || capture.model.id !== ctx.model?.id) throw Object.assign(Error('Pi 尚未捕获当前模型的原始请求'),{code:'SUPERLCM_PI_CAPTURE_INVALID'})
   let model=capture.model
   if(snapshot.summaryModel){
@@ -161,13 +189,16 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
   // summarizePiFork owns one idle deadline for staging, payload conversion and
   // stream consumption; nested timers used to obscure which attempt expired.
   const branch={messages:[...branchMessages,{role:'user',content:directive,timestamp:Date.now()}]}
-  const run=async transport=>{
+  const defaultTransport=model.api==='openai-codex-responses'?'sse':undefined
+  const run=async (transport=defaultTransport,{captureOnly=false}={})=>{
     sent=false
+    const captureController=captureOnly?new AbortController():null
+    const runSignal=captureController?(signal?AbortSignal.any([signal,captureController.signal]):captureController.signal):signal
     const stream=ctx.modelRegistry.streamSimple(model, branch, {
-    // Codex keys its socket continuation by sessionId, but its prompt cache
-    // key is on the replayed payload. Isolate the socket, not the cache key.
-    sessionId: model.api==='openai-codex-responses'?`${snapshot.session_id}:superlcm-summary`:snapshot.session_id,
-    reasoning: normalizePiReasoning(capture.reasoning), signal, ...(transport?{transport}:{}),
+    // Keep the exact foreground sessionId so Codex sticky cache routing hits 98%+
+    // prompt cache; isolate from the foreground WebSocket via HTTP SSE transport.
+    sessionId: snapshot.session_id,
+    reasoning: normalizePiReasoning(capture.reasoning), signal: runSignal, ...(transport?{transport}:{}),
     ...(!override&&capture.requestHeaders?{headers:capture.requestHeaders}:{}),
     ...(model.api==='openai-codex-responses'?{onProviderStreamEvent(event){
       if(event?.type==='response.output_item.added'&&!['message','reasoning'].includes(event.item?.type)||/^response\.[^.]+_call\./.test(event?.type||''))startedTool=true
@@ -175,7 +206,7 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
     onPayload(payload) {
       signal?.throwIfAborted()
       if(isCurrent&&!isCurrent()){invalidated=stale();throw invalidated}
-      if(transport==='sse'&&finalizedWire){sent=true;return clonePiPayload(finalizedWire)}
+      if(transport==='sse'&&finalizedWire&&!captureOnly){sent=true;return clonePiPayload(finalizedWire)}
       const targetField=override?requestField(payload):field
       const generated=requestMessages(payload,targetField),original=requestMessages(capture.payload,field)
       const instructionAt=Array.isArray(generated)?generated.findLastIndex(item=>item?.role==='user'):-1
@@ -230,6 +261,10 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
       wireSettings=targetField==='context.messages'?withMessages(replay,targetField,undefined):Object.fromEntries(Object.entries(replay).filter(([key])=>key!==targetField))
       if (input >= finalLimit) {capacityError=Object.assign(Error('Pi 后台分支最终请求没有足够输入空间，原文保留'),{code:'SUPERLCM_PI_PREFIX_CAPACITY'});throw capacityError}
       if(model.api==='openai-codex-responses')finalizedWire=clonePiPayload(replay)
+      if(captureOnly){
+        captureController.abort()
+        throw Object.assign(Error('SuperLcm detached fork payload ready'),{code:'SUPERLCM_DETACHED_CAPTURE_DONE'})
+      }
       return replay
       }
       // Apply the same complete extension chain to every branch byte, including
@@ -237,11 +272,48 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
       return capture.transformPayload?Promise.resolve(capture.transformPayload(replay)).then(finalize):finalize(replay)
     }
     })
+    if(captureOnly){
+      try{await stream.result()}catch(error){if(error?.code!=='SUPERLCM_DETACHED_CAPTURE_DONE'&&!finalizedWire)throw error}
+      return null
+    }
     if(typeof stream?.[Symbol.asyncIterator]==='function')for await(const event of stream){
       signal?.throwIfAborted()
       if(['text_delta','thinking_delta'].includes(event.type)&&typeof event.delta==='string'&&event.delta.trim())progress?.()
     }
     return stream.result()
+  }
+  if(canUseDetachedCodexFork(detachedOptions,model,ctx)){
+    const auth=await ctx.modelRegistry.getApiKeyAndHeaders(model).catch(()=>null)
+    if(auth?.ok&&auth.apiKey){
+      try{await run('sse',{captureOnly:true})}
+      catch(error){if(invalidated)throw invalidated;if(capacityError)throw capacityError;if(unsupported)throw unsupported;if(!finalizedWire)throw error}
+      signal?.throwIfAborted()
+      if(invalidated)throw invalidated
+      if(capacityError)throw capacityError
+      if(unsupported)throw unsupported
+      if(finalizedWire){
+        const mergedHeaders={...(!override&&capture.requestHeaders?capture.requestHeaders:{}),...(auth.headers||{})}
+        const workerModel=auth.baseUrl?{...model,baseUrl:auth.baseUrl}:model
+        const {sourceMessages:_omitMessages,...snapshotForWorker}=snapshot
+        const job=await spawnDetachedPiFork(detachedOptions,{
+          model:workerModel,
+          apiKey:auth.apiKey,
+          headers:mergedHeaders,
+          reasoning:normalizePiReasoning(capture.reasoning),
+          finalizedWire,
+          snapshot:snapshotForWorker,
+          staged,
+          plan,
+          planningOptions,
+          wirePrefix,
+          wireSettings,
+          nativeReserve,
+          safety,
+          timeoutMs,
+        },{signal,progress})
+        return {detachedPrepared:true,draftKey:snapshot.draftKey,usage:job.usage||null,elapsedMs:job.elapsedMs||null}
+      }
+    }
   }
   let result
   try {
@@ -259,38 +331,5 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
   if(invalidated)throw invalidated
   if(capacityError)throw capacityError
   if(unsupported)throw unsupported
-  if(!result||typeof result.stopReason!=='string'||!Array.isArray(result.content)||result.content.some(block=>!block||typeof block.type!=='string'))throw Object.assign(Error('Pi 供应商没有返回有效的完成结果，原文保留'),{code:'SUPERLCM_PI_UNSUPPORTED_REQUEST'})
-  if (!sent || result.stopReason !== 'stop' || result.content.some(block => block.type === 'toolCall')) {
-    const message=String(result.errorMessage||result.stopReason||'缺少完成回执')
-    const code=message.includes('upstream_reset_replay_refused')?'SUPERLCM_PI_REPLAY_REFUSED':result.stopReason==='length'?'SUPERLCM_PI_PREFIX_CAPACITY':result.content.some(block=>block.type==='toolCall')?'SUPERLCM_PI_INVALID_SUMMARY':null
-    throw Object.assign(Error('Pi 后台分支未完整结束，原文保留：'+message.slice(0,1000)),code?{code}:{})
-  }
-  // Planning allocates space across levels; it is not an exact tokenizer limit.
-  // Persist the sent output limit so the archive worker revalidates the same
-  // tree without imposing the smaller prompt goal a second time. The installed
-  // root still has its independent compaction and request-capacity checks.
-  const text=result.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
-  const sentLimit=piOutputReserve(wireSettings,model),actual=result.usage?.output
-  const countedInput=['input','cacheRead','cacheWrite'].map(key=>result.usage?.[key]??0)
-  // Subscription gateways may remove an unsupported output cap. A complete
-  // reply is still usable when its full receipt (including cached input and
-  // reasoning output) fits both the original output allowance and the window.
-  const receiptFits=Number.isSafeInteger(actual)&&actual>0&&actual<=nativeReserve&&countedInput.every(n=>Number.isSafeInteger(n)&&n>=0)&&countedInput.some(n=>n>0)&&countedInput.reduce((a,b)=>a+b,0)+actual+safety<model.contextWindow
-  if(Number.isFinite(actual)&&actual>sentLimit){
-    if(actual>nativeReserve)throw Object.assign(Error('Pi 供应商返回的输出用量超过原始额度，原文保留'),{code:'SUPERLCM_PI_UNSUPPORTED_REQUEST'})
-    if(!receiptFits)throw Object.assign(Error('Pi 后台分支输出回执无法确认窗口安全，需缩小完整前缀。原文保留'),{code:'SUPERLCM_PI_PREFIX_CAPACITY'})
-  }
-  // The continuation root is checked independently before installation. Never
-  // discard a usable, completed reply just because a gateway ignored our cap.
-  const verified=Number.isSafeInteger(actual)&&actual>0&&(actual<=sentLimit||receiptFits)
-  const treeOptions={...planningOptions,targetTokens:verified?Math.max(sentLimit,estimateSummaryTokens(text)):sentLimit}
-  let tree
-  try{tree=parseForkTree(text,plan,undefined,treeOptions)}
-  catch(error){
-    if(error.message==='后台分支摘要超过总输出预算')throw Object.assign(error,{code:'SUPERLCM_PI_PREFIX_CAPACITY'})
-    throw Object.assign(error,{code:'SUPERLCM_PI_INVALID_SUMMARY'})
-  }
-  const blocks=tree.filter(n=>n.level===0)
-  return { blocks, tree, treeOptions, model: model.id, provider: model.provider, usage: result.usage,
-    sourceDigest: forkHash(snapshot.source), prefixHash: forkHash(wirePrefix), requestSettingsHash: forkHash(wireSettings) }
+  return validatePiForkResult(result,{sent,model,plan,planningOptions,wirePrefix,wireSettings,nativeReserve,safety,snapshot})
 }

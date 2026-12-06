@@ -191,7 +191,8 @@ test('Pi preserves the native Codex wire prefix when a system update follows the
  assert.deepEqual(original.input.slice(0,prefix.length),prefix)
  let sent
  const ctx={model,modelRegistry:{streamSimple(_model,context,options){return {result:async()=>{
-  assert.equal(options.sessionId,`${snapshot.session_id}:superlcm-summary`,'background fork must not replace the foreground WebSocket continuation')
+  assert.equal(options.sessionId,snapshot.session_id,'background fork keeps foreground sessionId so Codex sticky cache routing hits 98%+ prompt cache')
+  assert.equal(options.transport,'sse','background Codex fork uses HTTP SSE to stay isolated from the foreground WebSocket continuation')
   sent=await options.onPayload({...toWire(context.messages),prompt_cache_key:options.sessionId})
   assert.equal(sent.prompt_cache_key,original.prompt_cache_key,'keep the provider prompt-cache identity')
   return {stopReason:'stop',content:[{type:'text',text:JSON.stringify({blocks:[{index:0,summary:'# State\nInspection remains pending.'}]})}]}
@@ -211,7 +212,7 @@ test('native Codex summary falls back to HTTP once on an observed socket break',
   return {stopReason:'stop',content:[{type:'text',text:JSON.stringify({blocks:[{index:0,summary:'# State\nInspection remains pending.'}]})}]}
  }}}}}
  const result=await summarizePiFork(ctx,{...snapshot,sourceMessages:[first,second]},{...capture,model,transformPayload:body=>({...body,transform:++transforms})},{stage:async()=>{stages++;return {checkpoints:[]}}})
- assert.equal(stages,1);assert.equal(transforms,1);assert.deepEqual(calls.map(x=>x.transport),[undefined,'sse']);assert.deepEqual(calls[0].wire,calls[1].wire)
+ assert.equal(stages,1);assert.equal(transforms,1);assert.deepEqual(calls.map(x=>x.transport),['sse','sse']);assert.deepEqual(calls[0].wire,calls[1].wire)
  assert.equal(result.blocks[0].summary,'# State\nInspection remains pending.')
 })
 

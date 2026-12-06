@@ -46,7 +46,7 @@
     "test:installed-package": "node scripts/verify-installed-package.mjs",
     "test:reliability": "node --experimental-loader ./scripts/dsh-runtime-loader.mjs --test test/dsh-reliability-matrix.test.js",
     "test:claude-module": "node scripts/verify-claude-module.mjs",
-    "test:pi": "node --test test/pi-provider-boundary.test.js test/pi-fork.test.js test/pi-incremental.test.js test/pi-controls.test.js test/pi-compaction.test.js",
+    "test:pi": "node --test test/pi-provider-boundary.test.js test/pi-fork.test.js test/pi-detached-fork.test.js test/pi-incremental.test.js test/pi-controls.test.js test/pi-compaction.test.js",
     "test:main-fork": "node --test test/main-fork.test.js test/pi-fork.test.js && node --experimental-loader ./scripts/dsh-runtime-loader.mjs --test test/dsh-main-fork.test.js test/dsh-passive-fork.test.js test/dsh-fork-safety.test.js test/dsh-fork-retry.test.js"
   },
   "repository": {

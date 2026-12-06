@@ -98,6 +98,19 @@ else if (command==='web') {
   try { const web=await startWeb({port});process.stdout.write(`SuperLcm local console: ${web.url}\n`) }
   catch(error) { if(error.code!=='EADDRINUSE')throw error; process.stderr.write(`Port ${port} is already in use. If the console is already running, open http://127.0.0.1:${port}/ ; otherwise pass another port: node src/cli.js web <port>\n`); process.exitCode=1 }
 }
+else if (command==='pi-fork-worker') {
+  const store=new ClaudeStore()
+  try {
+    const [{preparePi},{validatePiForkResult},{runDetachedPiForkWorker}]=await Promise.all([
+      import('./pi-compaction.js'),
+      import('./pi-fork.js'),
+      import('./pi-detached-fork.js'),
+    ])
+    const job=await readHook(128*1024*1024)
+    await runDetachedPiForkWorker(job,{store,preparePi,validatePiForkResult})
+  } catch { process.exitCode=1 }
+  finally { store.close() }
+}
 else if (['pi-prepare','pi-stage','pi-ready','pi-compact'].includes(command)) {
   const store=new ClaudeStore()
   try {
