@@ -146,9 +146,8 @@ else if (command==='pi-policy') {
 // Retired hooks stay inert so an older host configuration cannot resume capture.
 else if (command==='hermes-hook') { process.stdin.resume();process.stdout.write('{}\n') }
 else if (command==='pi-hook') {
-  // Called by the SuperLcm Pi extension after each turn.
+  // Pi reports lifecycle events asynchronously; it never requests chat context here.
   const store=new ClaudeStore()
-  let reply={}
   try {
     const input=await readHook(),event=input.hook_event_name
     // A background summary run (SUPERLCM_CLI_WORKER) is never captured as a conversation.
@@ -161,11 +160,10 @@ else if (command==='pi-hook') {
       if(['off','cli','api','main-fork'].includes(mode))store.setSummaryMode(result.session,mode)
       if(event==='session_compact')store.markCompaction(result.session)
       if(['agent_settled','session_compact','session_shutdown'].includes(event))scheduleSummary(store,result.session,mode,model)
-      // Pi before_agent_start: the only moments a note can reach the AI this turn.
     }
   } catch(error) { if(!error.quiet)process.stderr.write('SuperLcm: '+error.message+'\n') }
   finally { store.close() }
-  process.stdout.write(JSON.stringify(reply)+'\n')
+  process.stdout.write('{}\n')
 }
 // The Claude plugin brings its own hooks; an older hook in Claude's settings then stays quiet, so each turn is handled once.
 else if (command==='hook' && process.env.SUPERLCM_VIA_PLUGIN!=='1' && claudePluginEnabled()) {}

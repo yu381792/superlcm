@@ -200,6 +200,15 @@ test('setup prefers a node no AI tool bundles, and replaces an older SuperLcm ho
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('generated Pi turn-start hook does not await the archive worker',fixture(async({dir,store})=>{
+ const {piExtension}=await import('../src/pi.js'),file=join(dir,'extension.mjs')
+ writeFileSync(file,piExtension({node:process.execPath,script,home:store.dir}))
+ const {default:install}=await import(new URL('file://'+file)),hooks=new Map()
+ install({on:(name,fn)=>hooks.set(name,fn),registerCommand(){}})
+ const ctx={sessionManager:{getSessionId:()=>null,getSessionFile:()=>null}}
+ assert.equal(hooks.get('before_agent_start')({},ctx),undefined)
+}))
+
 test('Pi reports lifecycle events without assigning summary work to the chatting model',fixture(({env,store})=>{
  env.PI_CODING_AGENT_DIR=join(env.HOME,'pi-agent');const root=configFiles('pi',env).transcripts;mkdirSync(join(root,'--p--'),{recursive:true});const file=join(root,'--p--','s.jsonl')
  const msg=(i)=>({type:'message',id:'m'+i,parentId:i?'m'+(i-1):null,message:{role:i%2?'assistant':'user',content:[{type:'text',text:'point '+i+' about the alpha plan'}]}})
@@ -208,7 +217,7 @@ test('Pi reports lifecycle events without assigning summary work to the chatting
  const hook=event=>{const r=spawnSync(process.execPath,[script,'pi-hook','--home',store.dir],{env,input:JSON.stringify({hook_event_name:event,session_id:'mem',session_file:file}),encoding:'utf8',timeout:10000});assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout)}
  const reply=hook('before_agent_start')
  assert.equal(reply.context,undefined)
- assert.equal(hook('turn_end').context,undefined,'only the turn-start event carries a note')
+ assert.equal(hook('turn_end').context,undefined)
  const again=new ClaudeStore(store.dir)
  try{
   const fresh=summaryWork(again,'pi-mem',{recent:true})

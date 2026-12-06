@@ -157,7 +157,8 @@ export default function (pi) {
     try{await connect()}catch(error){ctx.ui?.notify?.("SuperLcm tools unavailable: "+error.message,"warning");}
     report(ctx,"session_start");
   });
-  for (const event of ["before_agent_start", "turn_end", "agent_settled", "session_compact"]) pi.on(event, async (_event, ctx) => report(ctx, event));
+  // Archival does not inject chat context; never wait for the index worker.
+  for (const event of ["before_agent_start", "turn_end", "agent_settled", "session_compact"]) pi.on(event, (_event, ctx) => report(ctx, event));
   pi.on("session_shutdown", async (_event, ctx) => { report(ctx, "session_shutdown"); generation++; lastStamp.clear(); try { client?.close(); } catch {} client = null; connecting = null; });
   pi.registerCommand("superlcm-status", { description: "Show whether SuperLcm is loaded", handler: async (_args, ctx) => {
     const tools = pi.getActiveTools().filter(n => n.startsWith("lcm_"));
