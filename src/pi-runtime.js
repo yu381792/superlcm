@@ -238,22 +238,43 @@ export function registerPiCompaction(pi, options, {
     notice(ctx,reason==='fixed-overhead'?'系统提示或工具定义已超出模型窗口，请减少工具或更换大窗口模型。原文完整保留。':'上下文保护已暂停模型请求。'+preparation+'原文和当前请求已保留。')
     protectionAbort=!!ctx.signal;ctx.abort?.()
   }
+  const calibratedTailTokens = (ctx, current, cut, budget = capacity(ctx, current)) => {
+    const rawTail = estimatePiMessages(piDialogueMessages(current.slice(cut)), ctx.model)
+    if (!budget || !Number.isFinite(budget.observed) || budget.observed <= 0) return rawTail
+    const rawWhole = Math.max(0, budget.estimated - budget.fixed)
+    const measuredDialogue = Math.max(0, budget.observed - budget.fixed)
+    if (rawWhole > 0 && measuredDialogue > 0 && rawWhole > measuredDialogue) {
+      return Math.round(rawTail * (measuredDialogue / rawWhole))
+    }
+    return rawTail
+  }
   const staleSnapshot = (ctx, current, snap, summaryTokens = 0, forcePrefix = false) => {
     const u = usage(ctx), p = policy()
     if (!snap || !Number.isFinite(u.window) || u.window <= 0) return false
     if (forcePrefix) {
       if (snap.leafId === ctx.sessionManager.getLeafId()) return false
       const leaf = current.findIndex(e => e.sourceEntry.id === snap.leafId)
-      if (leaf >= 0 && current.slice(leaf + 1).every(e => e.messages.length === 0 && e.sourceEntry.type === 'custom' &&
-        ['superlcm-summary-resize','superlcm-summary-failure','superlcm-summary-prepared','superlcm-summary-foreground-timeout'].includes(e.sourceEntry.customType))) return false
+      if (leaf >= 0 && current.slice(leaf + 1).every(e =>
+        (e.messages.length === 0 && e.sourceEntry.type === 'custom' &&
+          ['superlcm-summary-resize','superlcm-summary-failure','superlcm-summary-prepared','superlcm-summary-foreground-timeout','superlcm-compaction-pause','superlcm-deferred-input'].includes(e.sourceEntry.customType))
+        || (e.messages.length > 0 && e.messages.every(m => m?.role === 'assistant' && m.stopReason === 'aborted' && !(Array.isArray(m.content) ? m.content.length : m.content)))
+      )) return false
     }
     const cut = current.findIndex(e => e.sourceEntry.id === snap.firstKeptEntryId)
     if (cut <= 0) return true
-    const tail = estimatePiMessages(piDialogueMessages(current.slice(cut)), ctx.model)
-    const maxTail = Math.min(u.window * Math.max(.2, Math.round((p.ratio - .55) * 1e12) / 1e12), Math.max(90000, (p.keep || 20000) + u.window * .12))
+    const c = capacity(ctx, current)
+    const tail = calibratedTailTokens(ctx, current, cut, c)
+    const maxTail = Math.min(u.window * Math.max(.2, Math.round((p.ratio - .55) * 1e12) / 1e12), Math.max(90000, (p.keep || 20000) + u.window * .22))
     if (tail + summaryTokens < maxTail) return false
     const next = makeSnapshot(ctx, p, settings())
-    return !!next && next.firstKeptEntryId !== snap.firstKeptEntryId && (next.sourceTokens ?? 0) - (snap.sourceTokens ?? 0) >= Math.min(u.window * .1, 40000)
+    if (!next || next.firstKeptEntryId === snap.firstKeptEntryId) return false
+    if ((next.sourceTokens ?? 0) - (snap.sourceTokens ?? 0) < Math.min(u.window * .1, 40000)) return false
+    // Never discard an already-ready main-fork draft that safely frees large room
+    // when the replacement snapshot would exceed inputLimit and shrink back smaller.
+    if (p.summaryMode === 'main-fork' && c && next.sourceTokens >= c.inputLimit && c.fixed + tail + summaryTokens < c.inputLimit * .75) {
+      return false
+    }
+    return true
   }
   function prepare(ctx, force = false, requestBudget) {
     try {
@@ -450,7 +471,7 @@ export function registerPiCompaction(pi, options, {
       rejectedPrepared.add(selected.snapshot.draftKey);stop(); failed(ctx); return null
     }
     const c = capacity(ctx, current), cut = current.findIndex(e => e.sourceEntry.id === selected.snapshot.firstKeptEntryId)
-    const tail = estimatePiMessages(piDialogueMessages(current.slice(cut)),ctx.model), summaryTokens = estimateSummaryTokens(compaction.summary)
+    const tail = calibratedTailTokens(ctx, current, cut, c), summaryTokens = estimateSummaryTokens(compaction.summary)
     if (!c || c.fixed + tail + summaryTokens + extra >= c.inputLimit || staleSnapshot(ctx, current, selected.snapshot, summaryTokens, selected.forcePrefix)) {
       rejectedPrepared.add(selected.snapshot.draftKey);stop(); status(ctx, 'SuperLCM：旧摘要覆盖不足，后台重新准备'); return null
     }

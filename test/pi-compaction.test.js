@@ -1718,3 +1718,38 @@ test('Pi calibrates post-compaction notice via measured ratio after mid-session 
   assert.ok(reported>0&&reported<uncalibrated-10,`expected ratio-calibrated notice (${reported}K) well below raw character estimate (${uncalibrated}K)`)
  }finally{r.handlers.get('session_shutdown')()}
 })
+
+test('Pi accepts a ready 70%-prepared 500K draft at 408K and keeps resized drafts across pause/deferred-input/aborted entries',async()=>{
+ let forks=0,prepared=null
+ const r=runtime({tokens:355000,readPolicy:mainForkPolicy,
+  responder:async(opts,snap)=>opts.command==='pi-stage'?{revision:'fixture'}:opts.command==='pi-prepare'?(prepared={draftKey:snap.draftKey,snapshot:snap,compaction:{summary,firstKeptEntryId:snap.firstKeptEntryId}}):prepared,
+  fork:async(_ctx,_snap,_capture,{stage})=>{forks++;await stage();return {blocks:[],tree:[]}}})
+ r.ctx.model.contextWindow=500000;r.ctx.model.maxTokens=128000
+ r.rows.splice(0,r.rows.length,
+  ...Array.from({length:12},(_,i)=>({sourceEntry:{id:'base-'+i,type:'message'},messages:[{role:i%2?'assistant':'user',content:i%2?[{type:'text',text:'历史实验与代码分析记录 '.repeat(3500)}]:'请推进主线实验并核对账本 '.repeat(3500)}]})),
+  {sourceEntry:{id:'paid-70',type:'message'},messages:[{role:'assistant',provider:'test',model:'chat',stopReason:'stop',usage:{input:2000,output:500,cacheRead:352000,cacheWrite:0,totalTokens:354500},content:[{type:'text',text:'已完成70%阶段。'}]}]},
+ )
+ try{
+  captureRuntime(r);await until(()=>r.api.getState()?.ready)
+  assert.equal(forks,1)
+  // Grow naturally from 70% (345K) to 81.7% (408K) with ~95-105K estimated tail.
+  for(let i=0;i<4;i++){
+   r.rows.push({sourceEntry:{id:'grow-u-'+i,type:'message'},messages:[{role:'user',content:'推进下一轮验证并检查回执 '.repeat(2200)}]})
+   r.rows.push({sourceEntry:{id:'grow-a-'+i,type:'message'},messages:[{role:'assistant',provider:'test',model:'chat',stopReason:'stop',usage:{input:2500,output:400,cacheRead:350000+i*18000,cacheWrite:0,totalTokens:352900+i*18000},content:[{type:'text',text:'核查结果与指标记录 '.repeat(2200)}]}]})
+  }
+  r.ctx.tokens=408657
+  const accepted=await r.api.ready(r.ctx)
+  assert.ok(accepted?.summary,'ready 70% draft on 500K window must NOT be discarded at 408K when tail+summary is ~100K')
+
+  // Also verify a resized forcePrefix draft survives pause + aborted empty assistant + deferred-input entries without infinite loop.
+  const resizedState=r.api.getState()
+  resizedState.forcePrefix=true
+  r.rows.push(
+   {sourceEntry:{id:'p1',type:'custom',customType:'superlcm-compaction-pause'},messages:[]},
+   {sourceEntry:{id:'ab1',type:'message'},messages:[{role:'assistant',provider:'test',model:'chat',stopReason:'aborted',content:[]}]},
+   {sourceEntry:{id:'def1',type:'custom',customType:'superlcm-deferred-input'},messages:[]},
+  )
+  const keptAcrossPause=await r.api.ready(r.ctx)
+  assert.ok(keptAcrossPause?.summary,'resized draft must stay valid across pause/aborted/deferred-input entries')
+ }finally{r.handlers.get('session_shutdown')()}
+})
