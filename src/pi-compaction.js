@@ -73,8 +73,9 @@ export function stagePi(store, input, { env = process.env } = {}) {
   if (captured.skipped) throw Error('Pi 原文归档尚未完成')
   const {branch,byId}=activeBranch(store, captured.session, input.leafId, input.firstKeptEntryId)
   const checkpoints=piCheckpointBlocks(store,captured.session,input,branch,byId)
+  const language=detectSummaryLanguage(branch.map(userTextFromRecord).filter(Boolean))
   const draftPublication=draftKeyValid(input.draftKey)?reservePiDraft(store,captured.session):undefined
-  return {archived:true,revision:piPreparationRevision(store,captured.session,env),checkpoints,...(draftPublication?{draftPublication}:{})}
+  return {archived:true,revision:piPreparationRevision(store,captured.session,env),checkpoints,language,...(draftPublication?{draftPublication}:{})}
 }
 export async function compactPi(store, input, { signal, summarize = summarizeWithModel, env = process.env, validatePublication } = {}) {
   const policy = readPiPolicy(store.dir)

@@ -1019,3 +1019,21 @@ test('Pi invalidates pre-compaction receipts inside kept entries when projection
  assert.equal(measuredPiContextTokens(withPostReply,model,null,[...branch,{id:'u2',type:'message',parentId:'c1'},{id:'a2',type:'message',parentId:'u2'}]),125575)
  assert.equal(measuredPiContextTokens(withPostReply,model,null),125575)
 })
+
+test('Pi fork passes explicit detected language into forkDirective and adds language correction on quality retry',async()=>{
+ const zhUser={role:'user',content:'请核查 S207 实验状态与官方回包，保留原始日志。',timestamp:1}
+ const zhReply={role:'assistant',content:[{type:'text',text:'收到，开始核查。'}],timestamp:2}
+ const zhCapture={...capture,messages:[zhUser,zhReply],payload:{...payload,messages:[{role:'user',content:zhUser.content},{role:'assistant',content:'收到，开始核查。'}]}}
+ const seenDirectives=[]
+ const ctx={model:capture.model,modelRegistry:{streamSimple(_m,context,options){
+  const directive=context.messages.at(-1).content
+  seenDirectives.push(directive)
+  options.onPayload({...zhCapture.payload,messages:[...zhCapture.payload.messages,{role:'user',content:directive}]})
+  return {result:async()=>({stopReason:'stop',content:[{type:'text',text:'# S207 状态\n已核查原文，保留原始日志。'}]})}
+ }}}
+ await summarizePiFork(ctx,{...snapshot,sourceMessages:[zhUser,zhReply]},zhCapture,{stage:async()=>({checkpoints:[]})})
+ assert.match(seenDirectives[0],/Use Chinese for every block summary and every Markdown heading/)
+ await summarizePiFork(ctx,{...snapshot,sourceMessages:[zhUser,zhReply]},zhCapture,{stage:async()=>({checkpoints:[]}),previousFailure:'quality'})
+ assert.match(seenDirectives[1],/failed the summary language or Markdown heading check/)
+ assert.match(seenDirectives[1],/in Chinese/)
+})

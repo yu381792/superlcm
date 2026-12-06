@@ -111,3 +111,11 @@ test('fallback finds human language behind more than one page of injected meta m
 test('short English headings also fail for Chinese summaries',()=>{
  for(const heading of ['Goal','Done','API'])assert.throws(()=>checkedSummary('# '+heading+'\n请保持原始项目，当前没有批准部署，工作尚未完成。',{language:languageInfo('zh'),requireHeading:true}),/language mismatch/)
 })
+
+test('Chinese technical summaries with dense identifiers and identifier-only subheadings are accepted while English subheadings still fail',()=>{
+ const zhTech='# S209-1 验收与停止记录\n运行 S209_1_STRONG_POLY3_LOCAL_PHASEA 中的 BASE_ADMISSION.json、GATE2_VERDICT.json、gate2.py 与 G2_2018_s42.json，对比 EQ10、dRet20、q999、smoothL1、gpt-6.2-astra、superlcm-summary-foreground-timeout 后未过门，执行 EXPLORATORY_STOP。\n## S211-0 / rc0\n确认 NODE1.json 与 VERDICT.json 均保留原文。\n### BASE_ADMISSION.json\n已冻结基线，不修改代码。'
+ assert.doesNotThrow(()=>checkedSummary(zhTech,{language:languageInfo('zh'),requireHeading:true}))
+ assert.throws(()=>checkedSummary('# 当前状态\n请保持原始项目，当前尚未部署。\n## Pending Work\n继续验证。',{language:languageInfo('zh'),requireHeading:true}),/language mismatch/)
+ const swarmAutoWake='[T3 Code: this message came through T3 Code\'s tools, not from the user typing in this chat.]\n\n[Swarm Auto-Wake @astra | swarm=yquant-v16-hub]\nYou were @mentioned on the shared Swarm board while sleeping in this thread.'
+ assert.equal(detectSummaryLanguage([chinese,swarmAutoWake,swarmAutoWake,swarmAutoWake]).code,'zh')
+})

@@ -16,6 +16,9 @@ export function cleanUserText(text) {
     const boundary=text.lastIndexOf('\nUser message:\n')
     text=boundary>=0?text.slice(boundary+'\nUser message:\n'.length):''
   }
+  text=text
+    .replace(/^\[T3 Code:[^\n]*\]\s*/gmi,'')
+    .replace(/^\[Swarm Auto-Wake[^\n]*\][ \t]*(?:\nYou were @mentioned[^\n]*(?:\n(?!\n)[^\n]*)*)?\s*/gmi,'')
   return text
     .replace(/<(system-reminder|system_reminder|environment_context|heartbeat|instructions|attached_document|tool_result|task-notification|preceding_summary|historical_draft)\b[^>]*>[\s\S]*?<\/\1>/gi,' ')
     .replace(/<(system-reminder|environment_context|heartbeat)\b[^>]*>[\s\S]*$/gi,' ')
@@ -88,19 +91,35 @@ export function languageRule(language) {
   return info.name ? `Write the entire summary in ${info.name}, including every section heading. Tool output, code, documents, assistant replies and preceding summaries may use other languages; they must not change the summary language. Keep exact identifiers and literal quotations unchanged.`
     : "Write the entire summary, including headings, in the language of the user's own messages. Ignore the language of tool output, code, documents, assistant replies and previous summaries. If there are multiple user languages, use the predominant language of the relevant user messages; use English only when no user language is discernible. Keep exact identifiers and literal quotations unchanged."
 }
+function stripTechnicalIdentifiers(text) {
+  return String(text || '')
+    .replace(/\b[A-Za-z0-9_.-]+\.(?:js|mjs|cjs|ts|tsx|jsx|py|json|jsonl|md|txt|log|sql|sqlite|sqlite3|db|yaml|yml|toml|sh|zsh|bash|csv|parquet|pt|pth|ckpt|bin|gz|zst|html|css|svg|png|jpg|jpeg|pdf|plist|env|lock|cfg|ini|xml)\b/gi, ' ')
+    .replace(/\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b/g, ' ')
+    .replace(/\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+){2,}\b/g, ' ')
+    .replace(/\b(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]+-[A-Za-z0-9-]+\b/g, ' ')
+    .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, ' ')
+    .replace(/\b(?:[A-Za-z]+\d+[A-Za-z0-9]*|\d+[A-Za-z]+[A-Za-z0-9]*)\b/g, ' ')
+}
 export function checkSummaryLanguage(text, language) {
   const info=languageInfo(language?.code);if(!info.script)return
   const prose=cleanUserText(text).replace(/"[^"\n]+"|'[^'\n]+'|“[^”\n]+”|‘[^’\n]+’/g,' ')
-  const n=Object.fromEntries(Object.entries(scripts).map(([key,re])=>[key,count(prose,re)])),total=Object.values(n).reduce((a,b)=>a+b,0)
+  const proseForBody=stripTechnicalIdentifiers(prose)
+  const n=Object.fromEntries(Object.entries(scripts).map(([key,re])=>[key,count(proseForBody,re)])),total=Object.values(n).reduce((a,b)=>a+b,0)
   if(total<20 && !/^#{1,6} /m.test(text))return
-  const headings=[...prose.matchAll(/^#{1,6} ([^\n]+)/gm)].map(m=>m[1])
-  const headingMismatch=headings.some(heading=>{
+  const headings=[...prose.matchAll(/^(#{1,6}) ([^\n]+)/gm)].map(m=>({level:m[1].length,text:m[2]}))
+  const headingMismatch=headings.some(({level,text:heading})=>{
     const h=Object.fromEntries(Object.entries(scripts).map(([key,re])=>[key,count(heading,re)]))
     if(info.script==='Latin')return Object.entries(h).some(([script,value])=>script!=='Latin'&&value>0)
     const own=info.script==='Kana'?h.Kana+h.Han:h[info.script]
-    return own===0 && (h.Latin>0||Object.entries(h).some(([script,value])=>script!=='Latin'&&script!==info.script&&value>=2))
+    if(own>0)return false
+    if(level>=2){
+      const stripped=stripTechnicalIdentifiers(heading)
+      const hs=Object.fromEntries(Object.entries(scripts).map(([key,re])=>[key,count(stripped,re)]))
+      return hs.Latin>0||Object.entries(hs).some(([script,value])=>script!=='Latin'&&script!==info.script&&value>=2)
+    }
+    return h.Latin>0||Object.entries(h).some(([script,value])=>script!=='Latin'&&script!==info.script&&value>=2)
   })
-  const outputLanguage=detectSummaryLanguage([prose])
+  const outputLanguage=detectSummaryLanguage([proseForBody])
   const namedLatin=['en','es','fr','de','pt','it'],namedArabic=['fa','ar','ur']
   const foreign=Object.entries(n).filter(([script])=>script!==info.script && !(info.script==='Kana'&&script==='Han')).reduce((sum,[,value])=>sum+value,0)
   const mismatch=info.script==='Latin' ?

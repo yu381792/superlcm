@@ -12,6 +12,7 @@ import { summaryAttempt } from './summary-attempt.js'
 import { piAuxiliaryRequest } from './pi-provider-boundary.js'
 import { estimatePiRequest, piOutputReserve,limitPiOutput,isPiEffortUpdate,clonePiPayload,piCodexSocketInterrupted } from './pi-request.js'
 import { canUseDetachedCodexFork, spawnDetachedPiFork } from './pi-detached-fork.js'
+import { detectSummaryLanguage, userTextsFromMessages } from './summary-language.js'
 let converter
 async function convert(messages,{blockImages=false}={}) {
   if (!converter) {
@@ -154,11 +155,15 @@ async function runPiFork(ctx, snapshot, capture, { signal, stage, timeoutMs, pro
   const plan = await piForkPlanConverted(snapshot, convertedMessages,{...staged,blockImages}).catch(error=>{error.code='SUPERLCM_PI_CAPTURE_INVALID';throw error})
   signal?.throwIfAborted()
   const nativeReserve=Math.min(piOutputReserve(null,model),override?piOutputReserve(null,model):piOutputReserve(capture.payload,model))
-  const correction=['invalid_json','invalid_summary'].includes(previousFailure)
-    ?'\nThe previous attempt failed output validation. Return only the required JSON object, escape every double quote (\\") and newline (\\n) inside summary strings, separate array elements with commas, include every planned leaf and parent exactly once in index order, start each summary with a heading in the requested language, and respect the separate continuation and archive budgets. Do not call tools or continue the task.':''
+  const summaryLanguage=staged?.language?.name?staged.language:detectSummaryLanguage(userTextsFromMessages(snapshot.sourceMessages),userTextsFromMessages(capture.messages))
+  const langLabel=summaryLanguage?.name||'the language of the user messages'
+  const correction=previousFailure==='quality'
+    ?`\nThe previous attempt failed the summary language or Markdown heading check. Write EVERY block summary and EVERY Markdown heading (#, ##, ###) in ${langLabel} (never write headings solely in another language), keep exact identifiers unchanged inside ${langLabel} headings/prose, and return only the required JSON object without calling tools.`
+    :['invalid_json','invalid_summary'].includes(previousFailure)
+      ?`\nThe previous attempt failed output validation. Return only the required JSON object, escape every double quote (\\") and newline (\\n) inside summary strings, separate array elements with commas, include every planned leaf and parent exactly once in index order, start each summary with a heading in ${langLabel}, and respect the separate continuation and archive budgets. Do not call tools or continue the task.`:''
   const makeDirective=reserve=>{
     const options={fanout:snapshot.summaryTuning?.fanout||4,incremental:true,...continuationBudgets(reserve,snapshot.tokensBefore,plan.length>1)}
-    return {options,text:forkDirective(plan,options.targetTokens,undefined,options)+correction}
+    return {options,text:forkDirective(plan,options.targetTokens,summaryLanguage?.name||undefined,options)+correction}
   }
   let {options:planningOptions,text:directive}=makeDirective(nativeReserve)
   const safety=Math.max(1024,model.contextWindow*.02)
